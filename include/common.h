@@ -72,6 +72,11 @@ _Noreturn void die_msg_at(const char *file, int line, const char *fmt, ...)
 /* Parsuje liczbę z zakresu [min, max]; zwraca 0 lub -1 przy błędzie */
 int parse_long(const char *str, long min, long max, long *out);
 
+/* Zamieniają nazwę z argv (np. "E5", "TRUCK", "SHOP") na enum; zwracają 0 lub -1 */
+int parse_fuel(const char *str, FuelType *out);
+int parse_vehicle(const char *str, VehicleType *out);
+int parse_mode(const char *str, DriverMode *out);
+
 /* Wypełnia konfigurację z argv; przy błędnych danych kończy proces */
 void parse_config(int argc, char **argv, SimConfig *cfg);
 

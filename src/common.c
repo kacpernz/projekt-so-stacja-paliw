@@ -105,6 +105,61 @@ int parse_long(const char *str, long min, long max, long *out)
     return 0;
 }
 
+static const char *const fuel_names[FUEL_COUNT] = {
+    [FUEL_E5] = "E5",   [FUEL_E10] = "E10", [FUEL_B7] = "B7",
+    [FUEL_B10] = "B10", [FUEL_LPG] = "LPG", [FUEL_CNG] = "CNG",
+    [FUEL_LNG] = "LNG", [FUEL_H2] = "H2",   [FUEL_EV] = "EV",
+    [FUEL_NONE] = "NONE",
+};
+
+static const char *const vehicle_names[VEHICLE_COUNT] = {
+    [VEHICLE_CAR] = "CAR", [VEHICLE_TRUCK] = "TRUCK", [VEHICLE_BUS] = "BUS",
+};
+
+static const char *const mode_names[MODE_COUNT] = {
+    [MODE_TANK] = "TANK", [MODE_CHARGE] = "CHARGE", [MODE_SHOP] = "SHOP",
+};
+
+/* Zwraca indeks nazwy w tablicy lub -1; wielkość liter ma znaczenie */
+static int find_name(const char *str, const char *const *names, int count)
+{
+    for (int i = 0; i < count; i++) {
+        if (strcmp(str, names[i]) == 0)
+            return i;
+    }
+    return -1;
+}
+
+int parse_fuel(const char *str, FuelType *out)
+{
+    int i = find_name(str, fuel_names, FUEL_COUNT);
+
+    if (i == -1)
+        return -1;
+    *out = (FuelType)i;
+    return 0;
+}
+
+int parse_vehicle(const char *str, VehicleType *out)
+{
+    int i = find_name(str, vehicle_names, VEHICLE_COUNT);
+
+    if (i == -1)
+        return -1;
+    *out = (VehicleType)i;
+    return 0;
+}
+
+int parse_mode(const char *str, DriverMode *out)
+{
+    int i = find_name(str, mode_names, MODE_COUNT);
+
+    if (i == -1)
+        return -1;
+    *out = (DriverMode)i;
+    return 0;
+}
+
 static int parse_int_opt(int opt, const char *arg, int min, int max)
 {
     long value;
