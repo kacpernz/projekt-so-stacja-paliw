@@ -1,0 +1,119 @@
+#ifndef IPC_H
+#define IPC_H
+
+#include "common.h"
+
+#include <stddef.h>
+#include <sys/ipc.h>
+#include <sys/msg.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
+#include <sys/types.h>
+
+#define IPC_KEY_PATH ".ipc_key"
+#define IPC_PERMS    0600
+
+/* Identyfikatory projektu dla ftok() */
+#define PROJ_SHM           'S'
+#define PROJ_SEM           'M'
+#define PROJ_MSG_CASHIER_1 'A'
+#define PROJ_MSG_CASHIER_2 'B'
+#define PROJ_MSG_CASHIER_3 'C'
+#define PROJ_MSG_REPLY     'R'
+
+/* Indeksy w tablicy semaforów; *_BASE + indeks stanowiska lub kasy (od 0) */
+enum {
+    SEM_SHM_MUTEX = 0,
+    SEM_LOG_MUTEX,
+    SEM_STATION_QUEUE_BASE,
+    SEM_STATION_METER_BASE = SEM_STATION_QUEUE_BASE + NUM_STATIONS,
+    SEM_PARK_PRIO = SEM_STATION_METER_BASE + NUM_STATIONS,
+    SEM_PARK_NORM,
+    SEM_CASHIER_WAKE_BASE,
+    SEM_READY = SEM_CASHIER_WAKE_BASE + NUM_CASHIERS,
+    SEM_TOTAL
+};
+
+_Static_assert(SEM_TOTAL == 28, "tablica semaforów musi mieć 28 elementów");
+
+/* Typy komunikatów w kolejkach kas; mniejszy mtype = wyższy priorytet */
+#define MSG_TYPE_VIP      1L
+#define MSG_TYPE_NORMAL   2L
+#define MSG_TYPE_INTERNAL 3L /* obudzenie lub zakończenie kasy, odbierane na końcu */
+
+/* msgtyp dla msgrcv() w kasie: -N odbiera tylko mtype <= N, od najmniejszego */
+#define MSG_CASHIER_RCV_TYPE (-3L)
+
+_Static_assert(MSG_TYPE_VIP > 0 && MSG_TYPE_VIP < MSG_TYPE_NORMAL &&
+               MSG_TYPE_NORMAL < MSG_TYPE_INTERNAL,
+               "zła kolejność priorytetów komunikatów");
+_Static_assert(MSG_TYPE_INTERNAL <= -MSG_CASHIER_RCV_TYPE,
+               "msgrcv() w kasie nie odbierze komunikatu wewnętrznego");
+
+typedef enum { ST_OPEN = 0, ST_CLOSED = 1 } StationStatus;
+typedef enum { CS_CLOSED = 0, CS_OPEN = 1, CS_CLOSING = 2 } CashierStatus;
+
+typedef struct {
+    StationStatus status;
+    int bay_occupied;  /* 1 = na stanowisku stoi pojazd */
+    int meter_cleared; /* 1 = licznik 0.00, 0 = czeka na zapłatę */
+    int waiting_bay;   /* czekający na wjazd na stanowisko */
+    int waiting_meter; /* 1 = pojazd na stanowisku czeka na 0.00 */
+    pid_t current_pid; /* pojazd na stanowisku, 0 = brak */
+    pid_t unpaid_pid;  /* pojazd, który jeszcze nie zapłacił, 0 = brak */
+} StationSlot;
+
+typedef struct {
+    CashierStatus status;
+    pid_t pid;
+    int queue_len;
+    int served_count;
+} CashierSlot;
+
+/* Zawartość pamięci dzielonej; dostęp pod SEM_SHM_MUTEX */
+typedef struct {
+    int sim_minutes; /* minuty od 00:00 (0..1439) */
+    int ms_per_sim_min;
+    int sim_day;
+
+    int station_closing; /* Sygnał 3: brak nowych wjazdów */
+    int fire_alarm;      /* Sygnał 4: natychmiastowa ewakuacja */
+    int active_drivers;
+    int total_generated;
+    int total_served;
+    int total_rejected_fuel;
+
+    StationSlot stations[NUM_STATIONS];
+    CashierSlot cashiers[NUM_CASHIERS];
+
+    int parking_free;
+    int park_wait_prio; /* czekający po tankowaniu, przed zapłatą */
+    int park_wait_norm; /* czekający klienci tylko-sklep */
+
+    pid_t manager_pid;
+} StationState;
+
+typedef struct {
+    long mtype;         /* MSG_TYPE_*, a w kolejce potwierdzeń PID kierowcy */
+    pid_t driver_pid;
+    int station_id;     /* 0..9 lub -1 przy samych zakupach */
+    int has_bistro;
+    int left_bay_early; /* 1 = odjechał na parking przed zapłatą */
+    int amount_grosze;
+    int result;         /* 0 = OK, -1 = przerwane (pożar) */
+} CashierMsg;
+
+/* Rozmiar dla msgsnd()/msgrcv(), czyli bez pola mtype */
+#define CASHIER_MSG_PAYLOAD (sizeof(CashierMsg) - offsetof(CashierMsg, driver_pid))
+
+_Static_assert(CASHIER_MSG_PAYLOAD <= 48, "payload CashierMsg przekracza 48 bajtów");
+
+/* glibc nie definiuje tej unii, a wymaga jej semctl() */
+union semun {
+    int val;
+    struct semid_ds *buf;
+    unsigned short *array;
+    struct seminfo *__buf;
+};
+
+#endif
