@@ -116,4 +116,12 @@ union semun {
     struct seminfo *__buf;
 };
 
+/* Tworzy .ipc_key i wszystkie zasoby IPC; zwraca podpięty, zainicjalizowany stan stacji.
+ * Przy błędzie kończy proces, więc ipc_destroy() trzeba wcześniej podać do err_init() */
+StationState *ipc_create(const SimConfig *cfg);
+
+/* Usuwa zasoby utworzone przez ipc_create(); poza procesem właściciela nic nie robi.
+ * Można wołać wielokrotnie */
+void ipc_destroy(void);
+
 #endif
