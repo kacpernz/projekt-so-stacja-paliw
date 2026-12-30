@@ -153,6 +153,23 @@ IpcResult ipc_sem_wait(int sem_num);
 /* V(n) na semaforze pass-the-baton: budzi n czekających; n = 0 nic nie robi */
 IpcResult ipc_sem_post(int sem_num, int n);
 
+/* UWAGA: żadnej z poniższych funkcji ipc_send_*() i ipc_recv_*() nie wolno wołać
+ * z zajętym SEM_SHM_MUTEX. Mogą zablokować proces (pusta lub pełna kolejka), a ten,
+ * kto miałby go obudzić, czekałby na muteks - zakleszczenie całej stacji.
+ * Po sygnale nie ponawiają, tylko zwracają IPC_INTR. cashier_idx = 0..NUM_CASHIERS-1 */
+
+/* Wysyła komunikat do kasy; msg->mtype to jeden z MSG_TYPE_* */
+IpcResult ipc_send_cashier(int cashier_idx, const CashierMsg *msg);
+
+/* Odbiera komunikat w kasie: najpierw VIP, potem zwykłe, na końcu wewnętrzne */
+IpcResult ipc_recv_cashier(int cashier_idx, CashierMsg *out);
+
+/* Wysyła potwierdzenie do kierowcy; msg->mtype to jego PID */
+IpcResult ipc_send_reply(const CashierMsg *msg);
+
+/* Odbiera potwierdzenie przeznaczone dla kierowcy driver_pid */
+IpcResult ipc_recv_reply(pid_t driver_pid, CashierMsg *out);
+
 /* Haki dla log_set_sync() na SEM_LOG_MUTEX; nigdy nie kończą procesu.
  * Zwracają 0 lub -1, a po usunięciu albo odłączeniu IPC -1 bez komunikatu */
 int ipc_log_lock(void *ctx);

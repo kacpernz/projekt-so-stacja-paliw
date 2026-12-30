@@ -445,6 +445,73 @@ IpcResult ipc_sem_post(int sem_num, int n)
     return sem_result(sem_change_retry(sem_num, n, 0), "semop(V)");
 }
 
+static void check_cashier(const char *func, int cashier_idx)
+{
+    if (cashier_idx < 0 || cashier_idx >= NUM_CASHIERS)
+        die_msg("%s: indeks kasy %d spoza zakresu 0..%d", func, cashier_idx, NUM_CASHIERS - 1);
+}
+
+static void check_queue(const char *func, int queue, const CashierMsg *msg)
+{
+    if (msg == NULL)
+        die_msg("%s: brak bufora komunikatu (NULL)", func);
+    if (queue_ids[queue] == -1)
+        die_msg("%s: proces nie ma podpiętych zasobów IPC", func);
+}
+
+/* EINTR wraca do wywołującego, żeby sprawdził flagi pożaru i zamknięcia */
+static IpcResult msg_result(ssize_t rc, const char *what)
+{
+    if (rc != -1)
+        return IPC_OK;
+    if (errno == EINTR)
+        return IPC_INTR;
+    if (resource_gone())
+        return IPC_REMOVED;
+    die_syscall(what);
+}
+
+IpcResult ipc_send_cashier(int cashier_idx, const CashierMsg *msg)
+{
+    check_cashier(__func__, cashier_idx);
+    check_queue(__func__, cashier_idx, msg);
+    /* Innego typu kasa nigdy by nie odebrała albo msgsnd() zwróciłoby mylące EINVAL */
+    if (msg->mtype != MSG_TYPE_VIP && msg->mtype != MSG_TYPE_NORMAL &&
+        msg->mtype != MSG_TYPE_INTERNAL)
+        die_msg("%s: nieprawidłowy typ komunikatu %ld", __func__, msg->mtype);
+    return msg_result(msgsnd(queue_ids[cashier_idx], msg, CASHIER_MSG_PAYLOAD, 0),
+                      "msgsnd(kasa)");
+}
+
+IpcResult ipc_recv_cashier(int cashier_idx, CashierMsg *out)
+{
+    check_cashier(__func__, cashier_idx);
+    check_queue(__func__, cashier_idx, out);
+    return msg_result(msgrcv(queue_ids[cashier_idx], out, CASHIER_MSG_PAYLOAD,
+                             MSG_CASHIER_RCV_TYPE, 0),
+                      "msgrcv(kasa)");
+}
+
+IpcResult ipc_send_reply(const CashierMsg *msg)
+{
+    check_queue(__func__, QUEUE_REPLY, msg);
+    if (msg->mtype <= 0)
+        die_msg("%s: nieprawidłowy PID adresata %ld", __func__, msg->mtype);
+    return msg_result(msgsnd(queue_ids[QUEUE_REPLY], msg, CASHIER_MSG_PAYLOAD, 0),
+                      "msgsnd(potwierdzenie)");
+}
+
+IpcResult ipc_recv_reply(pid_t driver_pid, CashierMsg *out)
+{
+    check_queue(__func__, QUEUE_REPLY, out);
+    /* 0 odebrałoby cudze potwierdzenie, a wartość ujemna - każde z PID-em do |driver_pid| */
+    if (driver_pid <= 0)
+        die_msg("%s: nieprawidłowy PID kierowcy %ld", __func__, (long)driver_pid);
+    return msg_result(msgrcv(queue_ids[QUEUE_REPLY], out, CASHIER_MSG_PAYLOAD,
+                             (long)driver_pid, 0),
+                      "msgrcv(potwierdzenie)");
+}
+
 /* Bez die_syscall(): awaria logu nie może przerwać ewakuacji ani sprzątania */
 static int log_mutex_change(int delta, const char *what)
 {
