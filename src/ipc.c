@@ -16,7 +16,8 @@ static const int queue_proj[QUEUE_COUNT] = {
     [QUEUE_REPLY] = PROJ_MSG_REPLY,
 };
 
-/* Uchwyt różny od -1 (lub NULL) oznacza zasób utworzony przez owner_pid */
+/* Uchwyt różny od -1 (lub NULL) to zasób utworzony przez owner_pid albo, gdy owner_pid = 0,
+ * tylko dołączony przez ipc_attach() */
 static pid_t owner_pid = 0;
 static int key_file_created = 0;
 static int shm_id = -1;
@@ -215,6 +216,9 @@ StationState *ipc_create(const SimConfig *cfg)
     if (owner_pid != 0)
         die_msg("ipc_create: zasoby IPC są już utworzone (właściciel pid=%ld)",
                 (long)owner_pid);
+    /* Inaczej ipc_destroy() uznałoby dołączone zasoby za własne */
+    if (state != NULL)
+        die_msg("ipc_create: proces jest już dołączony do zasobów IPC");
 
     /* Przed pierwszym zasobem, żeby ipc_destroy() posprzątało też po błędzie w połowie */
     owner_pid = getpid();
@@ -280,4 +284,82 @@ void ipc_destroy(void)
         key_file_created = 0;
     }
     owner_pid = 0;
+}
+
+/* ENOENT: nie ma .ipc_key albo zasobu, czyli kierownik nie wystartował lub już posprzątał */
+static _Noreturn void die_attach(const char *what)
+{
+    if (errno == ENOENT)
+        die_msg("brak zasobów IPC (%s): kierownik nie działa", what);
+    die_syscall(what);
+}
+
+static key_t attach_key(int proj_id)
+{
+    key_t key = ftok(IPC_KEY_PATH, proj_id);
+
+    if (key == -1)
+        die_attach("ftok(" IPC_KEY_PATH ")");
+    return key;
+}
+
+StationState *ipc_attach(void)
+{
+    struct shmid_ds info;
+    void *addr;
+    pid_t pid;
+
+    if (state != NULL || owner_pid != 0)
+        die_msg("ipc_attach: proces ma już podpięte zasoby IPC");
+
+    /* Rozmiar 0, żeby niezgodny segment wykryło IPC_STAT, a nie ogólne EINVAL */
+    shm_id = shmget(attach_key(PROJ_SHM), 0, 0);
+    if (shm_id == -1)
+        die_attach("shmget");
+
+    sem_id = semget(attach_key(PROJ_SEM), SEM_TOTAL, 0);
+    if (sem_id == -1)
+        die_attach("semget");
+
+    for (int i = 0; i < QUEUE_COUNT; i++) {
+        queue_ids[i] = msgget(attach_key(queue_proj[i]), 0);
+        if (queue_ids[i] == -1)
+            die_attach("msgget");
+    }
+
+    if (shmctl(shm_id, IPC_STAT, &info) == -1)
+        die_syscall("shmctl(IPC_STAT)");
+    if (info.shm_segsz != sizeof(StationState))
+        die_msg("zły rozmiar pamięci dzielonej: %zu B zamiast %zu B (inna wersja programu?)",
+                (size_t)info.shm_segsz, sizeof(StationState));
+
+    addr = shmat(shm_id, NULL, 0);
+    if (addr == (void *)-1)
+        die_syscall("shmat");
+    state = addr;
+
+    /* Po kill -9 na kierowniku zasoby zostają w systemie, ale nikt ich już nie obsługuje */
+    pid = state->manager_pid;
+    if (!manager_alive(pid)) {
+        ipc_detach();
+        die_msg("kierownik (pid=%ld) nie działa, zostały po nim osierocone zasoby IPC",
+                (long)pid);
+    }
+
+    return state;
+}
+
+void ipc_detach(void)
+{
+    /* Właściciel sprząta przez ipc_destroy(); wyzerowanie uchwytów osierociłoby zasoby */
+    if (getpid() == owner_pid)
+        return;
+
+    if (state != NULL && shmdt(state) == -1)
+        warn_syscall("shmdt");
+    state = NULL;
+    shm_id = -1;
+    sem_id = -1;
+    for (int i = 0; i < QUEUE_COUNT; i++)
+        queue_ids[i] = -1;
 }

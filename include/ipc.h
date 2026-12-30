@@ -124,4 +124,12 @@ StationState *ipc_create(const SimConfig *cfg);
  * Można wołać wielokrotnie */
 void ipc_destroy(void);
 
+/* Dołącza kasjera lub kierowcę do zasobów utworzonych przez kierownika i zwraca stan stacji.
+ * Przy błędzie (np. kierownik nie działa) kończy proces */
+StationState *ipc_attach(void);
+
+/* Odłącza proces od zasobów, ale ich nie usuwa; w procesie właściciela nic nie robi.
+ * Można wołać wielokrotnie */
+void ipc_detach(void);
+
 #endif
