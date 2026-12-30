@@ -363,3 +363,108 @@ void ipc_detach(void)
     for (int i = 0; i < QUEUE_COUNT; i++)
         queue_ids[i] = -1;
 }
+
+static int sem_change(int sem_num, int delta, int flags)
+{
+    struct sembuf op = {
+        .sem_num = (unsigned short)sem_num,
+        .sem_op = (short)delta,
+        .sem_flg = (short)flags,
+    };
+
+    return semop(sem_id, &op, 1);
+}
+
+static int sem_change_retry(int sem_num, int delta, int flags)
+{
+    int rc;
+
+    do {
+        rc = sem_change(sem_num, delta, flags);
+    } while (rc == -1 && errno == EINTR);
+    return rc;
+}
+
+static IpcResult sem_result(int rc, const char *what)
+{
+    if (rc == 0)
+        return IPC_OK;
+    if (resource_gone())
+        return IPC_REMOVED;
+    die_syscall(what);
+}
+
+static int is_mutex(int sem_num)
+{
+    return sem_num == SEM_SHM_MUTEX || sem_num == SEM_LOG_MUTEX;
+}
+
+/* Pomylenie muteksu z semaforem pass-the-baton zepsułoby SEM_UNDO, więc to też błąd */
+static void check_sem(const char *func, int sem_num, int want_mutex)
+{
+    if (sem_num < 0 || sem_num >= SEM_TOTAL)
+        die_msg("%s: indeks semafora %d spoza zakresu 0..%d", func, sem_num, SEM_TOTAL - 1);
+    if (is_mutex(sem_num) != want_mutex)
+        die_msg("%s: semafor %d %s muteksem", func, sem_num, want_mutex ? "nie jest" : "jest");
+    if (sem_id == -1)
+        die_msg("%s: proces nie ma podpiętych zasobów IPC", func);
+}
+
+IpcResult ipc_mutex_lock(int sem_num)
+{
+    check_sem(__func__, sem_num, 1);
+    return sem_result(sem_change_retry(sem_num, -1, SEM_UNDO), "semop(blokada muteksu)");
+}
+
+IpcResult ipc_mutex_unlock(int sem_num)
+{
+    check_sem(__func__, sem_num, 1);
+    return sem_result(sem_change_retry(sem_num, 1, SEM_UNDO), "semop(zwolnienie muteksu)");
+}
+
+/* Bez SEM_UNDO: podnosi inny proces, więc cofnięcie P po śmierci dodałoby fałszywy sygnał */
+IpcResult ipc_sem_wait(int sem_num)
+{
+    int rc;
+
+    check_sem(__func__, sem_num, 0);
+    rc = sem_change(sem_num, -1, 0);
+    if (rc == -1 && errno == EINTR)
+        return IPC_INTR;
+    return sem_result(rc, "semop(P)");
+}
+
+IpcResult ipc_sem_post(int sem_num, int n)
+{
+    check_sem(__func__, sem_num, 0);
+    if (n < 0 || n > SEM_VALUE_LIMIT)
+        die_msg("%s: liczba budzonych %d spoza zakresu 0..%d", __func__, n, SEM_VALUE_LIMIT);
+    /* semop() z sem_op = 0 czekałby, aż semafor spadnie do zera */
+    if (n == 0)
+        return IPC_OK;
+    return sem_result(sem_change_retry(sem_num, n, 0), "semop(V)");
+}
+
+/* Bez die_syscall(): awaria logu nie może przerwać ewakuacji ani sprzątania */
+static int log_mutex_change(int delta, const char *what)
+{
+    if (sem_id == -1)
+        return -1;
+    if (sem_change_retry(SEM_LOG_MUTEX, delta, SEM_UNDO) == 0)
+        return 0;
+    if (!resource_gone())
+        warn_syscall(what);
+    return -1;
+}
+
+int ipc_log_lock(void *ctx)
+{
+    (void)ctx;
+    return log_mutex_change(-1, "semop(blokada logu)");
+}
+
+int ipc_log_unlock(void *ctx)
+{
+    (void)ctx;
+    return log_mutex_change(1, "semop(zwolnienie logu)");
+}

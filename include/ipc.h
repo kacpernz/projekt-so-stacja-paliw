@@ -116,6 +116,16 @@ union semun {
     struct seminfo *__buf;
 };
 
+/* Maksymalna wartość semafora Systemu V (SEMVMX), mieści się też w short sem_op */
+#define SEM_VALUE_LIMIT 32767
+
+/* Wynik operacji na semaforach i kolejkach; inne błędy kończą proces */
+typedef enum {
+    IPC_OK = 0,
+    IPC_INTR = -1,   /* przerwane sygnałem: sprawdź flagi, potem ponów albo wyjdź */
+    IPC_REMOVED = -2 /* zasoby IPC usunięte: koniec symulacji */
+} IpcResult;
+
 /* Tworzy .ipc_key i wszystkie zasoby IPC; zwraca podpięty, zainicjalizowany stan stacji.
  * Przy błędzie kończy proces, więc ipc_destroy() trzeba wcześniej podać do err_init() */
 StationState *ipc_create(const SimConfig *cfg);
@@ -131,5 +141,21 @@ StationState *ipc_attach(void);
 /* Odłącza proces od zasobów, ale ich nie usuwa; w procesie właściciela nic nie robi.
  * Można wołać wielokrotnie */
 void ipc_detach(void);
+
+/* Blokada i zwolnienie muteksu (SEM_SHM_MUTEX, SEM_LOG_MUTEX) z SEM_UNDO.
+ * Po EINTR ponawiają, więc zwracają tylko IPC_OK lub IPC_REMOVED */
+IpcResult ipc_mutex_lock(int sem_num);
+IpcResult ipc_mutex_unlock(int sem_num);
+
+/* P na semaforze pass-the-baton; po sygnale nie ponawia, tylko zwraca IPC_INTR */
+IpcResult ipc_sem_wait(int sem_num);
+
+/* V(n) na semaforze pass-the-baton: budzi n czekających; n = 0 nic nie robi */
+IpcResult ipc_sem_post(int sem_num, int n);
+
+/* Haki dla log_set_sync() na SEM_LOG_MUTEX; nigdy nie kończą procesu.
+ * Zwracają 0 lub -1, a po usunięciu albo odłączeniu IPC -1 bez komunikatu */
+int ipc_log_lock(void *ctx);
+int ipc_log_unlock(void *ctx);
 
 #endif
