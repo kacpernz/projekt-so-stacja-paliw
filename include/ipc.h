@@ -87,8 +87,9 @@ typedef struct {
     CashierSlot cashiers[NUM_CASHIERS];
 
     int parking_free;
-    int park_wait_prio; /* czekający po tankowaniu, przed zapłatą */
-    int park_wait_norm; /* czekający klienci tylko-sklep */
+    int park_wait_prio;    /* czekający po tankowaniu, przed zapłatą */
+    int park_wait_norm;    /* czekający klienci tylko-sklep */
+    int park_granted_norm; /* miejsca przekazane przez SEM_PARK_NORM, jeszcze nieprzejęte */
 
     pid_t manager_pid;
 } StationState;
@@ -169,6 +170,23 @@ IpcResult ipc_send_reply(const CashierMsg *msg);
 
 /* Odbiera potwierdzenie przeznaczone dla kierowcy driver_pid */
 IpcResult ipc_recv_reply(pid_t driver_pid, CashierMsg *out);
+
+/* Budzi kasę komunikatem MSG_TYPE_INTERNAL. Nie blokuje: pełna kolejka to też IPC_OK, bo kasa
+ * i tak ma co odebrać. Zwraca tylko IPC_OK lub IPC_REMOVED; wołać po zwolnieniu SEM_SHM_MUTEX */
+IpcResult ipc_notify_cashier(int cashier_idx);
+
+/* Minimalna liczba czynnych kas o danej porze, razem z Kasą 1 */
+int ipc_min_open_cashiers(int sim_minutes);
+
+/* Obie funkcje wymagają zajętego SEM_SHM_MUTEX i zmieniają stan najwyżej jednej kasy
+ * (nigdy Kasy 1). Indeks -1 oznacza brak zmiany */
+
+/* Otwiera kasę, gdy czynnych jest za mało albo któraś kolejka jest za długa */
+IpcResult ipc_open_cashier(StationState *st, int *opened_idx);
+
+/* Przełącza zbędną kasę w CS_CLOSING i zwraca jej indeks. Po zwolnieniu muteksu trzeba ją
+ * powiadomić przez ipc_notify_cashier(), bo może spać na pustej kolejce */
+int ipc_close_cashier(StationState *st);
 
 /* Haki dla log_set_sync() na SEM_LOG_MUTEX; nigdy nie kończą procesu.
  * Zwracają 0 lub -1, a po usunięciu albo odłączeniu IPC -1 bez komunikatu */

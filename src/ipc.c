@@ -13,6 +13,15 @@
 /* Każda ponowna próba oznacza, że w międzyczasie inny kierownik usunął .ipc_key */
 #define KEY_LOCK_ATTEMPTS 100
 
+/* Dzienne minimum kas obowiązuje dla DAY_START <= t < DAY_END */
+#define DAY_START_MINUTES  (9 * 60)
+#define DAY_END_MINUTES    (18 * 60)
+#define MIN_CASHIERS_DAY   2
+#define MIN_CASHIERS_NIGHT 1
+
+#define QUEUE_OPEN_LIMIT 5 /* dłuższa kolejka otwiera kolejną kasę */
+#define CLOSE_LOAD_LIMIT 5 /* kasa jest zbędna, gdy K / (N - 1) < 5 */
+
 /* Kolejki kas mają indeksy 0..NUM_CASHIERS-1, za nimi kolejka potwierdzeń */
 enum { QUEUE_REPLY = NUM_CASHIERS, QUEUE_COUNT };
 
@@ -536,6 +545,97 @@ IpcResult ipc_recv_reply(pid_t driver_pid, CashierMsg *out)
     return msg_result(msgrcv(queue_ids[QUEUE_REPLY], out, CASHIER_MSG_PAYLOAD,
                              (long)driver_pid, 0),
                       "msgrcv(potwierdzenie)");
+}
+
+IpcResult ipc_notify_cashier(int cashier_idx)
+{
+    CashierMsg msg = { .mtype = MSG_TYPE_INTERNAL, .station_id = -1 };
+    int rc;
+
+    check_cashier(__func__, cashier_idx);
+    check_queue(__func__, cashier_idx, &msg);
+    do {
+        rc = msgsnd(queue_ids[cashier_idx], &msg, CASHIER_MSG_PAYLOAD, IPC_NOWAIT);
+    } while (rc == -1 && errno == EINTR);
+    if (rc == -1 && errno == EAGAIN)
+        return IPC_OK;
+    return msg_result(rc, "msgsnd(powiadomienie kasy)");
+}
+
+int ipc_min_open_cashiers(int sim_minutes)
+{
+    if (sim_minutes >= DAY_START_MINUTES && sim_minutes < DAY_END_MINUTES)
+        return MIN_CASHIERS_DAY;
+    return MIN_CASHIERS_NIGHT;
+}
+
+static int any_queue_too_long(const StationState *st)
+{
+    for (int i = 0; i < NUM_CASHIERS; i++) {
+        if (st->cashiers[i].queue_len > QUEUE_OPEN_LIMIT)
+            return 1;
+    }
+    return 0;
+}
+
+/* Pierwsza działająca kasa dynamiczna w podanym stanie lub -1 */
+static int find_dynamic_cashier(const StationState *st, CashierStatus status)
+{
+    for (int i = 1; i < NUM_CASHIERS; i++) {
+        if (st->cashiers[i].pid != 0 && st->cashiers[i].status == status)
+            return i;
+    }
+    return -1;
+}
+
+IpcResult ipc_open_cashier(StationState *st, int *opened_idx)
+{
+    int open_count = 1; /* Kasa 1 zawsze: przy starcie Kasa 2 nie może otworzyć się za nią */
+    int idx;
+
+    *opened_idx = -1;
+    for (int i = 1; i < NUM_CASHIERS; i++)
+        open_count += st->cashiers[i].status == CS_OPEN;
+    if (open_count >= ipc_min_open_cashiers(st->sim_minutes) && !any_queue_too_long(st))
+        return IPC_OK;
+
+    /* Zamykana kasa jeszcze nie śpi: zbędne V obudziłoby ją dopiero po następnym zamknięciu */
+    idx = find_dynamic_cashier(st, CS_CLOSING);
+    if (idx == -1) {
+        idx = find_dynamic_cashier(st, CS_CLOSED);
+        if (idx == -1)
+            return IPC_OK;
+        if (ipc_sem_post(SEM_CASHIER_WAKE_BASE + idx, 1) != IPC_OK)
+            return IPC_REMOVED;
+    }
+    st->cashiers[idx].status = CS_OPEN;
+    *opened_idx = idx;
+    return IPC_OK;
+}
+
+int ipc_close_cashier(StationState *st)
+{
+    int open_count = 0, clients = 0, idx = -1;
+
+    for (int i = 0; i < NUM_CASHIERS; i++) {
+        open_count += st->cashiers[i].status == CS_OPEN;
+        clients += st->cashiers[i].queue_len;
+    }
+    /* Bez warunku o długiej kolejce kasa zamykałaby się tuż po otwarciu (np. 6 i 0 osób) */
+    if (open_count <= ipc_min_open_cashiers(st->sim_minutes) ||
+        clients >= CLOSE_LOAD_LIMIT * (open_count - 1) || any_queue_too_long(st))
+        return -1;
+
+    for (int i = 1; i < NUM_CASHIERS; i++) {
+        if (st->cashiers[i].status != CS_OPEN)
+            continue;
+        /* Przy remisie zamyka dalszą kasę, bo otwierana jest najpierw bliższa */
+        if (idx == -1 || st->cashiers[i].queue_len <= st->cashiers[idx].queue_len)
+            idx = i;
+    }
+    if (idx != -1)
+        st->cashiers[idx].status = CS_CLOSING;
+    return idx;
 }
 
 /* Bez die_syscall(): awaria logu nie może przerwać ewakuacji ani sprzątania */
