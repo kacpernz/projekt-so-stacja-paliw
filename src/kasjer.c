@@ -2,10 +2,16 @@
 #include "ipc.h"
 #include "logger.h"
 
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
+
+/* Czas obsługi klienta w minutach symulacji; zakupy w bistro wydłużają go o drugie losowanie */
+#define SERVICE_MIN_MINUTES 1
+#define SERVICE_MAX_MINUTES 2
 
 typedef enum { CMD_NONE = 0, CMD_CLOSE, CMD_OPEN } StationCommand;
 
@@ -150,10 +156,124 @@ static void handle_station_commands(const StationState *state)
     }
 }
 
+static int random_service_minutes(void)
+{
+    return SERVICE_MIN_MINUTES +
+           (int)(random() % (SERVICE_MAX_MINUTES - SERVICE_MIN_MINUTES + 1));
+}
+
+/* Odczekuje czas obsługi, zawsze poza muteksem. Po innym sygnale niż pożar dosypia resztę;
+ * IPC_INTR oznacza pożar */
+static IpcResult wait_service(const StationState *state, int has_bistro)
+{
+    struct timespec left;
+    long ms;
+
+    if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    ms = state->ms_per_sim_min;
+    if (ipc_mutex_unlock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+
+    ms *= random_service_minutes() + (has_bistro ? random_service_minutes() : 0);
+    left.tv_sec = ms / 1000;
+    left.tv_nsec = ms % 1000 * 1000000L;
+    while (!fire_requested) {
+        if (nanosleep(&left, &left) == 0)
+            break;
+        if (errno != EINTR)
+            die_syscall("nanosleep");
+    }
+    return fire_requested ? IPC_INTR : IPC_OK;
+}
+
+/* Zeruje licznik opłaconego stanowiska i budzi czekający na nim pojazd. Wymaga SEM_SHM_MUTEX;
+ * *cleared = 0, gdy stanowisko nie czeka na zapłatę od tego klienta */
+static IpcResult clear_meter(StationState *state, const CashierMsg *msg, int *cleared)
+{
+    StationSlot *station;
+
+    *cleared = 0;
+    if (msg->station_id < 0 || msg->station_id >= NUM_STATIONS)
+        return IPC_OK;
+    station = &state->stations[msg->station_id];
+    if (station->unpaid_pid != msg->driver_pid)
+        return IPC_OK;
+
+    station->meter_cleared = 1;
+    station->unpaid_pid = 0;
+    *cleared = 1;
+    if (station->waiting_meter == 0)
+        return IPC_OK;
+    /* V w tej samej sekcji co zerowanie waiting_meter: jedno czekanie, jedno podniesienie */
+    station->waiting_meter = 0;
+    return ipc_sem_post(SEM_STATION_METER_BASE + msg->station_id, 1);
+}
+
+/* Księguje zapłatę; IPC_INTR oznacza pożar, po którym stan stacji zostaje bez zmian */
+static IpcResult settle_payment(StationState *state, int cashier_idx,
+                                const CashierMsg *msg, int *cleared)
+{
+    if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    /* Czekanie na muteks ponawia się po EINTR, więc pożar mógł przyjść w jego trakcie */
+    if (fire_requested)
+        return ipc_mutex_unlock(SEM_SHM_MUTEX) == IPC_OK ? IPC_INTR : IPC_REMOVED;
+
+    if (clear_meter(state, msg, cleared) != IPC_OK)
+        return IPC_REMOVED;
+    state->cashiers[cashier_idx].queue_len--;
+    state->cashiers[cashier_idx].served_count++;
+    state->total_served++;
+    return ipc_mutex_unlock(SEM_SHM_MUTEX);
+}
+
+/* Przy pełnej kolejce potwierdzeń blokuje; ponawia po każdym sygnale poza pożarem */
+static IpcResult send_confirmation(const CashierMsg *request)
+{
+    CashierMsg reply = *request;
+    IpcResult rc = IPC_INTR;
+
+    reply.mtype = (long)request->driver_pid;
+    reply.result = 0;
+    while (rc == IPC_INTR && !fire_requested)
+        rc = ipc_send_reply(&reply);
+    return rc;
+}
+
+/* Obsługuje jednego klienta; wynik inny niż IPC_OK oznacza ewakuację */
+static IpcResult serve_customer(StationState *state, int cashier_idx, const CashierMsg *msg)
+{
+    char station[16] = "brak";
+    IpcResult rc;
+    int cleared, now;
+
+    rc = wait_service(state, msg->has_bistro);
+    if (rc != IPC_OK)
+        return rc;
+    rc = settle_payment(state, cashier_idx, msg, &cleared);
+    if (rc != IPC_OK)
+        return rc;
+    rc = send_confirmation(msg);
+    if (rc != IPC_OK)
+        return rc;
+
+    if (msg->station_id >= 0)
+        snprintf(station, sizeof(station), "%d", msg->station_id + 1);
+    now = log_time(state);
+    log_event(now, "obsłużono klienta: kasa=%d pid=%ld vip=%d stanowisko=%s kwota=%d.%02d zł",
+              cashier_idx + 1, (long)msg->driver_pid, msg->mtype == MSG_TYPE_VIP, station,
+              msg->amount_grosze / 100, msg->amount_grosze % 100);
+    if (msg->station_id >= 0 && !cleared)
+        log_event(now, "uwaga: stanowisko %s nie czekało na zapłatę od pid=%ld, licznik bez zmian",
+                  station, (long)msg->driver_pid);
+    return IPC_OK;
+}
+
 /* Pętla główna; wraca dopiero przy pożarze lub po usunięciu IPC. Sygnał, który trafi między
  * sprawdzenie flagi a zaśnięcie, nie zginie: kierownik wysyła po nim komunikat wewnętrzny,
  * a przy pożarze usuwa semafory i kolejki */
-static void run_cashier(const StationState *state, int cashier_idx)
+static void run_cashier(StationState *state, int cashier_idx)
 {
     while (!fire_requested) {
         CashierStatus status;
@@ -180,8 +300,8 @@ static void run_cashier(const StationState *state, int cashier_idx)
             return;
         if (rc == IPC_INTR || fire_requested || msg.mtype == MSG_TYPE_INTERNAL)
             continue;
-        /* Tymczasowo tylko wpis w logu: obsługa klienta w kroku 3.4 */
-        log_event(log_time(state), "odebrano klienta pid=%ld", (long)msg.driver_pid);
+        if (serve_customer(state, cashier_idx, &msg) != IPC_OK)
+            return;
     }
 }
 
@@ -202,6 +322,9 @@ int main(int argc, char **argv)
 
     /* Jak najwcześniej: domyślna reakcja na SIGRTMIN i SIGUSR1/2 zabiłaby proces */
     setup_signals(cashier_idx);
+
+    /* PID w ziarnie, bo kasy startują w tej samej sekundzie */
+    srandom((unsigned)time(NULL) ^ (unsigned)getpid());
 
     /* Przed otwarciem logu: bez kierownika proces kończy się tutaj i nie tworzy logs/ */
     state = ipc_attach();
