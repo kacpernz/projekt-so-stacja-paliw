@@ -15,6 +15,14 @@
 
 typedef enum { CMD_NONE = 0, CMD_CLOSE, CMD_OPEN } StationCommand;
 
+/* Stan kas w chwili decyzji o otwarciu lub zamknięciu, do wpisu w logu */
+typedef struct {
+    int now;
+    int clients;    /* K: suma wszystkich kolejek */
+    int open_count; /* N: liczba kas CS_OPEN */
+    int longest_queue;
+} CashierLoad;
+
 static volatile sig_atomic_t fire_requested = 0;    /* Sygnał 4 */
 static volatile sig_atomic_t closing_requested = 0; /* Sygnał 3 */
 /* Sygnały 1 i 2: ostatnie nieodebrane polecenie (StationCommand) dla każdego stanowiska */
@@ -134,12 +142,78 @@ static IpcResult register_cashier(StationState *state, int cashier_idx)
     return ipc_sem_post(SEM_READY, 1);
 }
 
-static IpcResult read_status(const StationState *state, int cashier_idx, CashierStatus *out)
+/* Wymaga SEM_SHM_MUTEX */
+static CashierLoad read_load(const StationState *state)
 {
+    CashierLoad load = { .now = state->sim_minutes };
+
+    for (int i = 0; i < NUM_CASHIERS; i++) {
+        const CashierSlot *slot = &state->cashiers[i];
+
+        load.clients += slot->queue_len;
+        load.open_count += slot->status == CS_OPEN;
+        if (slot->queue_len > load.longest_queue)
+            load.longest_queue = slot->queue_len;
+    }
+    return load;
+}
+
+/* Otwiera lub zamyka najwyżej jedną kasę; IPC_INTR oznacza pożar, po którym stan się nie zmienia */
+static IpcResult adjust_cashiers(StationState *state, int cashier_idx)
+{
+    CashierLoad load;
+    int opened, closing = -1, min_open;
+
     if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
         return IPC_REMOVED;
-    *out = state->cashiers[cashier_idx].status;
-    return ipc_mutex_unlock(SEM_SHM_MUTEX);
+    if (fire_requested)
+        return ipc_mutex_unlock(SEM_SHM_MUTEX) == IPC_OK ? IPC_INTR : IPC_REMOVED;
+    load = read_load(state);
+    if (ipc_open_cashier(state, &opened) != IPC_OK)
+        return IPC_REMOVED;
+    if (opened == -1)
+        closing = ipc_close_cashier(state);
+    if (ipc_mutex_unlock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+
+    min_open = ipc_min_open_cashiers(load.now);
+    if (opened != -1 && load.open_count < min_open)
+        log_event(load.now, "otwarcie kasy %d: za mało czynnych kas (minimum %d), K=%d N=%d",
+                  opened + 1, min_open, load.clients, load.open_count);
+    else if (opened != -1)
+        log_event(load.now, "otwarcie kasy %d: za długa kolejka (%d osób), K=%d N=%d",
+                  opened + 1, load.longest_queue, load.clients, load.open_count);
+    if (closing == -1)
+        return IPC_OK;
+
+    log_event(load.now, "zamykanie kasy %d: za mało klientów, K=%d N=%d",
+              closing + 1, load.clients, load.open_count);
+    /* Inna kasa może spać na pustej kolejce i sama nie zauważyłaby CS_CLOSING */
+    return closing == cashier_idx ? IPC_OK : ipc_notify_cashier(closing);
+}
+
+/* Odczytuje stan kasy, a zamykaną kasę bez klientów przełącza w CS_CLOSED. queue_len obejmuje
+ * też komunikaty w drodze, więc nikt, kto już wybrał tę kasę, nie zostanie bez obsługi */
+static IpcResult update_status(StationState *state, int cashier_idx, CashierStatus *out)
+{
+    CashierSlot *slot = &state->cashiers[cashier_idx];
+    CashierLoad load;
+    int closed;
+
+    if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    closed = !fire_requested && slot->status == CS_CLOSING && slot->queue_len == 0;
+    if (closed)
+        slot->status = CS_CLOSED;
+    *out = slot->status;
+    load = read_load(state);
+    if (ipc_mutex_unlock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+
+    if (closed)
+        log_event(load.now, "kasa %d zamknięta: kolejka obsłużona, K=%d N=%d",
+                  cashier_idx + 1, load.clients, load.open_count);
+    return IPC_OK;
 }
 
 /* Tymczasowo tylko wpis w logu: polecenia wykona krok 3.6 */
@@ -275,6 +349,10 @@ static IpcResult serve_customer(StationState *state, int cashier_idx, const Cash
  * a przy pożarze usuwa semafory i kolejki */
 static void run_cashier(StationState *state, int cashier_idx)
 {
+    /* Już przy starcie, żeby w dzień nie czekać z drugą kasą na pierwszego klienta */
+    if (adjust_cashiers(state, cashier_idx) != IPC_OK)
+        return;
+
     while (!fire_requested) {
         CashierStatus status;
         CashierMsg msg;
@@ -282,7 +360,7 @@ static void run_cashier(StationState *state, int cashier_idx)
 
         if (cashier_idx == 0)
             handle_station_commands(state);
-        if (read_status(state, cashier_idx, &status) != IPC_OK)
+        if (update_status(state, cashier_idx, &status) != IPC_OK)
             return;
         /* Czekanie na muteks ponawia się po EINTR, więc pożar mógł przyjść w jego trakcie */
         if (fire_requested)
@@ -300,7 +378,8 @@ static void run_cashier(StationState *state, int cashier_idx)
             return;
         if (rc == IPC_INTR || fire_requested || msg.mtype == MSG_TYPE_INTERNAL)
             continue;
-        if (serve_customer(state, cashier_idx, &msg) != IPC_OK)
+        if (serve_customer(state, cashier_idx, &msg) != IPC_OK ||
+            adjust_cashiers(state, cashier_idx) != IPC_OK)
             return;
     }
 }
