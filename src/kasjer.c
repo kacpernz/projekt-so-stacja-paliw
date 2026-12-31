@@ -158,6 +158,12 @@ static CashierLoad read_load(const StationState *state)
     return load;
 }
 
+/* Po Sygnale 3 stację opuścił ostatni kierowca. Wymaga SEM_SHM_MUTEX */
+static int work_finished(const StationState *state)
+{
+    return state->station_closing && state->active_drivers == 0;
+}
+
 /* Otwiera lub zamyka najwyżej jedną kasę; IPC_INTR oznacza pożar, po którym stan się nie zmienia */
 static IpcResult adjust_cashiers(StationState *state, int cashier_idx)
 {
@@ -168,6 +174,9 @@ static IpcResult adjust_cashiers(StationState *state, int cashier_idx)
         return IPC_REMOVED;
     if (fire_requested)
         return ipc_mutex_unlock(SEM_SHM_MUTEX) == IPC_OK ? IPC_INTR : IPC_REMOVED;
+    /* Kasy właśnie kończą pracę, więc nie ma po co otwierać następnej za już zakończoną */
+    if (work_finished(state))
+        return ipc_mutex_unlock(SEM_SHM_MUTEX);
     load = read_load(state);
     if (ipc_open_cashier(state, &opened) != IPC_OK)
         return IPC_REMOVED;
@@ -193,19 +202,26 @@ static IpcResult adjust_cashiers(StationState *state, int cashier_idx)
 }
 
 /* Odczytuje stan kasy, a zamykaną kasę bez klientów przełącza w CS_CLOSED. queue_len obejmuje
- * też komunikaty w drodze, więc nikt, kto już wybrał tę kasę, nie zostanie bez obsługi */
-static IpcResult update_status(StationState *state, int cashier_idx, CashierStatus *out)
+ * też komunikaty w drodze, więc nikt, kto już wybrał tę kasę, nie zostanie bez obsługi.
+ * *finished = 1, gdy stacja jest zamknięta i pusta: kasa jest już wypisana i ma się zakończyć */
+static IpcResult update_status(StationState *state, int cashier_idx, CashierStatus *out,
+                               int *finished)
 {
     CashierSlot *slot = &state->cashiers[cashier_idx];
     CashierLoad load;
-    int closed;
+    int closed, served;
 
     if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
         return IPC_REMOVED;
-    closed = !fire_requested && slot->status == CS_CLOSING && slot->queue_len == 0;
-    if (closed)
+    *finished = !fire_requested && work_finished(state);
+    closed = !fire_requested && !*finished &&
+             slot->status == CS_CLOSING && slot->queue_len == 0;
+    if (closed || *finished)
         slot->status = CS_CLOSED;
+    if (*finished)
+        slot->pid = 0;
     *out = slot->status;
+    served = slot->served_count;
     load = read_load(state);
     if (ipc_mutex_unlock(SEM_SHM_MUTEX) != IPC_OK)
         return IPC_REMOVED;
@@ -213,6 +229,9 @@ static IpcResult update_status(StationState *state, int cashier_idx, CashierStat
     if (closed)
         log_event(load.now, "kasa %d zamknięta: kolejka obsłużona, K=%d N=%d",
                   cashier_idx + 1, load.clients, load.open_count);
+    if (*finished)
+        log_event(load.now, "koniec pracy kasy %d: stacja zamknięta i pusta, obsłużeni klienci=%d",
+                  cashier_idx + 1, served);
     return IPC_OK;
 }
 
@@ -287,22 +306,76 @@ static IpcResult execute_open(StationState *state, int station_idx)
     return IPC_OK;
 }
 
-/* Wykonuje odebrane Sygnały 1 i 2; w Kasach 2 i 3 nic nie robi, bo ignorują te sygnały.
+/* Budzi Kasy 2 i 3 bez względu na to, czy śpią na semaforze, czy na pustej kolejce */
+static IpcResult wake_other_cashiers(void)
+{
+    for (int i = 1; i < NUM_CASHIERS; i++) {
+        if (ipc_sem_post(SEM_CASHIER_WAKE_BASE + i, 1) != IPC_OK ||
+            ipc_notify_cashier(i) != IPC_OK)
+            return IPC_REMOVED;
+    }
+    return IPC_OK;
+}
+
+/* Sygnał 3; IPC_INTR oznacza pożar, po którym stan stacji zostaje bez zmian */
+static IpcResult execute_station_closing(StationState *state)
+{
+    int now, repeated, drivers, bay = 0, meter = 0, parking = 0;
+
+    if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    if (fire_requested)
+        return ipc_mutex_unlock(SEM_SHM_MUTEX) == IPC_OK ? IPC_INTR : IPC_REMOVED;
+    now = state->sim_minutes;
+    drivers = state->active_drivers;
+    repeated = state->station_closing;
+    if (!repeated) {
+        state->station_closing = 1;
+        for (int i = 0; i < NUM_STATIONS; i++) {
+            bay += state->stations[i].waiting_bay;
+            meter += state->stations[i].waiting_meter;
+            if (close_station(state, i) != IPC_OK)
+                return IPC_REMOVED;
+        }
+        /* Bez SEM_PARK_PRIO: tam czekają kierowcy po tankowaniu, którzy muszą jeszcze zapłacić */
+        parking = state->park_wait_norm;
+        if (ipc_sem_post(SEM_PARK_NORM, parking) != IPC_OK)
+            return IPC_REMOVED;
+        state->park_wait_norm = 0;
+    }
+    if (ipc_mutex_unlock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+
+    if (repeated) {
+        log_event(now, "Sygnał 3: stacja jest już zamykana, bez zmian");
+        return IPC_OK;
+    }
+    log_event(now, "Sygnał 3: zamykanie stacji, kierowcy na stacji=%d, obudzeni: "
+              "w kolejkach=%d przy licznikach=%d czekający na parking=%d",
+              drivers, bay, meter, parking);
+    /* Pobudka od kierownika mogła przyjść przed station_closing i już jej nie powtórzy */
+    return drivers == 0 ? wake_other_cashiers() : IPC_OK;
+}
+
+/* Wykonuje odebrane Sygnały 1-3; w Kasach 2 i 3 nic nie robi, bo ignorują te sygnały.
  * Wynik inny niż IPC_OK oznacza ewakuację */
-static IpcResult handle_station_commands(StationState *state)
+static IpcResult handle_requests(StationState *state)
 {
     StationCommand commands[NUM_STATIONS];
     IpcResult rc = IPC_OK;
 
-    if (take_station_commands(commands) == 0)
-        return IPC_OK;
-    for (int i = 0; i < NUM_STATIONS && rc == IPC_OK; i++) {
-        if (commands[i] == CMD_CLOSE)
-            rc = execute_close(state, i);
-        else if (commands[i] == CMD_OPEN)
-            rc = execute_open(state, i);
+    if (take_station_commands(commands) > 0) {
+        for (int i = 0; i < NUM_STATIONS && rc == IPC_OK; i++) {
+            if (commands[i] == CMD_CLOSE)
+                rc = execute_close(state, i);
+            else if (commands[i] == CMD_OPEN)
+                rc = execute_open(state, i);
+        }
     }
-    return rc;
+    if (rc != IPC_OK || !closing_requested)
+        return rc;
+    closing_requested = 0;
+    return execute_station_closing(state);
 }
 
 static int random_service_minutes(void)
@@ -311,7 +384,7 @@ static int random_service_minutes(void)
            (int)(random() % (SERVICE_MAX_MINUTES - SERVICE_MIN_MINUTES + 1));
 }
 
-/* Odczekuje czas obsługi, zawsze poza muteksem. Po Sygnałach 1 i 2 wykonuje polecenia
+/* Odczekuje czas obsługi, zawsze poza muteksem. Po Sygnałach 1-3 wykonuje polecenia
  * i dosypia resztę; IPC_INTR oznacza pożar */
 static IpcResult wait_service(StationState *state, int has_bistro)
 {
@@ -333,7 +406,7 @@ static IpcResult wait_service(StationState *state, int has_bistro)
             break;
         if (errno != EINTR)
             die_syscall("nanosleep");
-        rc = handle_station_commands(state);
+        rc = handle_requests(state);
         if (rc != IPC_OK)
             return rc;
     }
@@ -423,50 +496,60 @@ static IpcResult serve_customer(StationState *state, int cashier_idx, const Cash
     return IPC_OK;
 }
 
-/* Pętla główna; wraca dopiero przy pożarze lub po usunięciu IPC. Sygnał, który trafi między
- * sprawdzenie flagi a zaśnięcie, nie zginie: kierownik wysyła po nim komunikat wewnętrzny,
- * a przy pożarze usuwa semafory i kolejki */
-static void run_cashier(StationState *state, int cashier_idx)
+/* Pętla główna; IPC_OK oznacza zwykły koniec pracy po Sygnale 3, inny wynik ewakuację.
+ * Sygnał, który trafi między sprawdzenie flagi a zaśnięcie, nie zginie: kierownik wysyła
+ * po nim komunikat wewnętrzny, a przy pożarze usuwa semafory i kolejki */
+static IpcResult run_cashier(StationState *state, int cashier_idx)
 {
     /* Już przy starcie, żeby w dzień nie czekać z drugą kasą na pierwszego klienta */
-    if (adjust_cashiers(state, cashier_idx) != IPC_OK)
-        return;
+    IpcResult rc = adjust_cashiers(state, cashier_idx);
+
+    if (rc != IPC_OK)
+        return rc;
 
     while (!fire_requested) {
         CashierStatus status;
         CashierMsg msg;
-        IpcResult rc;
+        IpcResult requests;
+        int finished;
 
-        if (update_status(state, cashier_idx, &status) != IPC_OK)
-            return;
+        /* Przed każdym zaśnięciem i po każdej pobudce, bo pętla zawsze wraca tutaj */
+        rc = update_status(state, cashier_idx, &status, &finished);
+        if (rc != IPC_OK || finished)
+            return rc;
         /* Czekanie na muteks ponawia się po EINTR, więc pożar mógł przyjść w jego trakcie */
         if (fire_requested)
-            return;
+            break;
 
         if (status == CS_CLOSED) {
             /* Pobudka mogła zostać z wcześniejszego otwarcia, więc decyduje ponowny odczyt stanu */
             if (ipc_sem_wait(SEM_CASHIER_WAKE_BASE + cashier_idx) == IPC_REMOVED)
-                return;
+                return IPC_REMOVED;
             continue;
         }
 
         rc = ipc_recv_cashier(cashier_idx, &msg);
         if (rc == IPC_REMOVED)
-            return;
+            return rc;
         /* Także przed obsługą klienta, bo sygnał mógł przyjść, zanim kasa zaczęła odbierać */
-        if (handle_station_commands(state) != IPC_OK)
-            return;
+        requests = handle_requests(state);
+        if (requests != IPC_OK)
+            return requests;
         if (rc == IPC_INTR || fire_requested || msg.mtype == MSG_TYPE_INTERNAL)
             continue;
-        if (serve_customer(state, cashier_idx, &msg) != IPC_OK ||
-            adjust_cashiers(state, cashier_idx) != IPC_OK)
-            return;
+        rc = serve_customer(state, cashier_idx, &msg);
+        if (rc == IPC_OK)
+            rc = adjust_cashiers(state, cashier_idx);
+        if (rc != IPC_OK)
+            return rc;
     }
+    return IPC_INTR;
 }
 
 int main(int argc, char **argv)
 {
     StationState *state;
+    IpcResult rc = IPC_INTR;
     char role[16];
     long id;
     int cashier_idx;
@@ -492,12 +575,15 @@ int main(int argc, char **argv)
     log_set_sync(ipc_log_lock, ipc_log_unlock, NULL);
     log_event(log_time(state), "start: kasa %ld", id);
 
-    if (!fire_requested && register_cashier(state, cashier_idx) == IPC_OK)
-        run_cashier(state, cashier_idx);
+    if (!fire_requested)
+        rc = register_cashier(state, cashier_idx);
+    if (rc == IPC_OK)
+        rc = run_cashier(state, cashier_idx);
 
     /* Od tej chwili kasa nie zmienia już StationState */
-    log_event(log_time(state), "ewakuacja: %s, koniec pracy kasy %ld",
-              fire_requested ? "pożar (Sygnał 4)" : "zasoby IPC usunięte", id);
+    if (rc != IPC_OK)
+        log_event(log_time(state), "ewakuacja: %s, koniec pracy kasy %ld",
+                  fire_requested ? "pożar (Sygnał 4)" : "zasoby IPC usunięte", id);
 
     log_set_sync(NULL, NULL, NULL);
     log_close();
