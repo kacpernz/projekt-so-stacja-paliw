@@ -1,4 +1,5 @@
 #include "common.h"
+#include "ipc.h"
 #include "logger.h"
 
 #include <stdlib.h>
@@ -14,14 +15,23 @@ static int parse_flag(const char *name, const char *arg)
     return (int)value;
 }
 
+static IpcResult read_sim_time(const StationState *state, int *out)
+{
+    if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    *out = state->sim_minutes;
+    return ipc_mutex_unlock(SEM_SHM_MUTEX);
+}
+
 int main(int argc, char **argv)
 {
+    StationState *state;
     FuelType fuel;
     VehicleType vehicle;
     DriverMode mode;
-    int vip, bistro, early_leave;
+    int vip, bistro, early_leave, now;
 
-    err_init("kierowca", NULL);
+    err_init("kierowca", ipc_detach);
     if (argc != DRIVER_ARGC)
         die_msg("użycie: kierowca <paliwo> <typ> <tryb> <vip> <bistro> <early_leave>");
 
@@ -44,11 +54,21 @@ int main(int argc, char **argv)
     if (mode == MODE_SHOP && early_leave)
         die_msg("early_leave=1 nie ma sensu w trybie SHOP");
 
+    /* Przed otwarciem logu: bez kierownika proces kończy się tutaj i nie tworzy logs/ */
+    state = ipc_attach();
     log_open("KIEROWCA");
-    log_event(LOG_NO_TIME,
-              "start: paliwo=%s typ=%s tryb=%s vip=%d bistro=%d early_leave=%d",
-              argv[1], argv[2], argv[3], vip, bistro, early_leave);
+    log_set_sync(ipc_log_lock, ipc_log_unlock, NULL);
+
+    if (read_sim_time(state, &now) == IPC_OK)
+        log_event(now,
+                  "start: paliwo=%s typ=%s tryb=%s vip=%d bistro=%d early_leave=%d",
+                  argv[1], argv[2], argv[3], vip, bistro, early_leave);
+    else
+        log_event(LOG_NO_TIME, "zasoby IPC usunięte przed startem, koniec pracy");
+
+    log_set_sync(NULL, NULL, NULL);
     log_close();
+    ipc_detach();
 
     /* vehicle posłuży do wyboru stanowiska w Etapie 4; tu tylko walidacja */
     (void)vehicle;
