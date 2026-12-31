@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 typedef enum { CMD_NONE = 0, CMD_CLOSE, CMD_OPEN } StationCommand;
 
@@ -100,21 +101,96 @@ static int take_station_commands(StationCommand out[NUM_STATIONS])
     return count;
 }
 
-static IpcResult read_sim_time(const StationState *state, int *out)
+/* Czas do wpisu w logu; po usunięciu IPC nieznany (wykryje to następna operacja) */
+static int log_time(const StationState *state)
+{
+    int now;
+
+    if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
+        return LOG_NO_TIME;
+    now = state->sim_minutes;
+    if (ipc_mutex_unlock(SEM_SHM_MUTEX) != IPC_OK)
+        return LOG_NO_TIME;
+    return now;
+}
+
+/* Wpisuje kasę do pamięci dzielonej i zgłasza jej gotowość kierownikowi */
+static IpcResult register_cashier(StationState *state, int cashier_idx)
 {
     if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
         return IPC_REMOVED;
-    *out = state->sim_minutes;
+    state->cashiers[cashier_idx].pid = getpid();
+    /* Stanu Kas 2 i 3 nie wolno nadpisać: ktoś mógł je już otworzyć */
+    if (cashier_idx == 0)
+        state->cashiers[cashier_idx].status = CS_OPEN;
+    if (ipc_mutex_unlock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    return ipc_sem_post(SEM_READY, 1);
+}
+
+static IpcResult read_status(const StationState *state, int cashier_idx, CashierStatus *out)
+{
+    if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    *out = state->cashiers[cashier_idx].status;
     return ipc_mutex_unlock(SEM_SHM_MUTEX);
+}
+
+/* Tymczasowo tylko wpis w logu: polecenia wykona krok 3.6 */
+static void handle_station_commands(const StationState *state)
+{
+    StationCommand commands[NUM_STATIONS];
+
+    if (take_station_commands(commands) == 0)
+        return;
+    for (int i = 0; i < NUM_STATIONS; i++) {
+        if (commands[i] != CMD_NONE)
+            log_event(log_time(state), "odebrano polecenie: %s stanowisko %d",
+                      commands[i] == CMD_CLOSE ? "zamknij" : "otwórz", i + 1);
+    }
+}
+
+/* Pętla główna; wraca dopiero przy pożarze lub po usunięciu IPC. Sygnał, który trafi między
+ * sprawdzenie flagi a zaśnięcie, nie zginie: kierownik wysyła po nim komunikat wewnętrzny,
+ * a przy pożarze usuwa semafory i kolejki */
+static void run_cashier(const StationState *state, int cashier_idx)
+{
+    while (!fire_requested) {
+        CashierStatus status;
+        CashierMsg msg;
+        IpcResult rc;
+
+        if (cashier_idx == 0)
+            handle_station_commands(state);
+        if (read_status(state, cashier_idx, &status) != IPC_OK)
+            return;
+        /* Czekanie na muteks ponawia się po EINTR, więc pożar mógł przyjść w jego trakcie */
+        if (fire_requested)
+            return;
+
+        if (status == CS_CLOSED) {
+            /* Pobudka mogła zostać z wcześniejszego otwarcia, więc decyduje ponowny odczyt stanu */
+            if (ipc_sem_wait(SEM_CASHIER_WAKE_BASE + cashier_idx) == IPC_REMOVED)
+                return;
+            continue;
+        }
+
+        rc = ipc_recv_cashier(cashier_idx, &msg);
+        if (rc == IPC_REMOVED)
+            return;
+        if (rc == IPC_INTR || fire_requested || msg.mtype == MSG_TYPE_INTERNAL)
+            continue;
+        /* Tymczasowo tylko wpis w logu: obsługa klienta w kroku 3.4 */
+        log_event(log_time(state), "odebrano klienta pid=%ld", (long)msg.driver_pid);
+    }
 }
 
 int main(int argc, char **argv)
 {
-    StationCommand commands[NUM_STATIONS];
     StationState *state;
     char role[16];
     long id;
-    int now, command_count;
+    int cashier_idx;
 
     err_init("kasjer", ipc_detach);
     if (argc != 2)
@@ -122,25 +198,24 @@ int main(int argc, char **argv)
     if (parse_long(argv[1], 1, NUM_CASHIERS, &id) == -1)
         die_msg("nieprawidłowy numer kasy '%s' (oczekiwano 1..%d)",
                 argv[1], NUM_CASHIERS);
+    cashier_idx = (int)id - 1;
 
     /* Jak najwcześniej: domyślna reakcja na SIGRTMIN i SIGUSR1/2 zabiłaby proces */
-    setup_signals((int)id - 1);
+    setup_signals(cashier_idx);
 
     /* Przed otwarciem logu: bez kierownika proces kończy się tutaj i nie tworzy logs/ */
     state = ipc_attach();
     snprintf(role, sizeof(role), "KASJER%ld", id);
     log_open(role);
     log_set_sync(ipc_log_lock, ipc_log_unlock, NULL);
+    log_event(log_time(state), "start: kasa %ld", id);
 
-    if (read_sim_time(state, &now) == IPC_OK)
-        log_event(now, "start: kasa %ld", id);
-    else
-        log_event(LOG_NO_TIME, "zasoby IPC usunięte przed startem, koniec pracy");
+    if (!fire_requested && register_cashier(state, cashier_idx) == IPC_OK)
+        run_cashier(state, cashier_idx);
 
-    /* Tymczasowo jeden odczyt: w kroku 3.3 zastąpi go pętla główna */
-    command_count = take_station_commands(commands);
-    log_event(LOG_NO_TIME, "sygnały odebrane przy starcie: pożar=%d zamknięcie=%d polecenia=%d",
-              (int)fire_requested, (int)closing_requested, command_count);
+    /* Od tej chwili kasa nie zmienia już StationState */
+    log_event(log_time(state), "ewakuacja: %s, koniec pracy kasy %ld",
+              fire_requested ? "pożar (Sygnał 4)" : "zasoby IPC usunięte", id);
 
     log_set_sync(NULL, NULL, NULL);
     log_close();
