@@ -216,18 +216,93 @@ static IpcResult update_status(StationState *state, int cashier_idx, CashierStat
     return IPC_OK;
 }
 
-/* Tymczasowo tylko wpis w logu: polecenia wykona krok 3.6 */
-static void handle_station_commands(const StationState *state)
+/* Zamyka stanowisko i budzi czekających na wjazd oraz na licznik, żeby wybrali inne.
+ * Tankowania w toku nie rusza. Wymaga SEM_SHM_MUTEX */
+static IpcResult close_station(StationState *state, int station_idx)
+{
+    StationSlot *station = &state->stations[station_idx];
+
+    station->status = ST_CLOSED;
+    /* V w tej samej sekcji co zerowanie liczników: każde czekanie dostaje jedno podniesienie */
+    if (ipc_sem_post(SEM_STATION_QUEUE_BASE + station_idx, station->waiting_bay) != IPC_OK)
+        return IPC_REMOVED;
+    station->waiting_bay = 0;
+    if (station->waiting_meter == 0)
+        return IPC_OK;
+    station->waiting_meter = 0;
+    return ipc_sem_post(SEM_STATION_METER_BASE + station_idx, 1);
+}
+
+/* Sygnał 1; IPC_INTR oznacza pożar, po którym stan stacji zostaje bez zmian */
+static IpcResult execute_close(StationState *state, int station_idx)
+{
+    StationSlot before;
+    int now;
+
+    if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    if (fire_requested)
+        return ipc_mutex_unlock(SEM_SHM_MUTEX) == IPC_OK ? IPC_INTR : IPC_REMOVED;
+    now = state->sim_minutes;
+    before = state->stations[station_idx];
+    if (before.status == ST_OPEN && close_station(state, station_idx) != IPC_OK)
+        return IPC_REMOVED;
+    if (ipc_mutex_unlock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+
+    if (before.status == ST_OPEN)
+        log_event(now, "Sygnał 1: stanowisko %d zamknięte, obudzeni: w kolejce=%d przy liczniku=%d",
+                  station_idx + 1, before.waiting_bay, before.waiting_meter);
+    else
+        log_event(now, "Sygnał 1: stanowisko %d było już zamknięte, bez zmian", station_idx + 1);
+    return IPC_OK;
+}
+
+/* Sygnał 2; IPC_INTR oznacza pożar, po którym stan stacji zostaje bez zmian */
+static IpcResult execute_open(StationState *state, int station_idx)
+{
+    StationStatus before;
+    int now, rejected;
+
+    if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    if (fire_requested)
+        return ipc_mutex_unlock(SEM_SHM_MUTEX) == IPC_OK ? IPC_INTR : IPC_REMOVED;
+    now = state->sim_minutes;
+    before = state->stations[station_idx].status;
+    /* Sygnał 3 mógł już przyjść, ale nie zostać jeszcze wykonany */
+    rejected = state->station_closing || closing_requested;
+    if (!rejected)
+        state->stations[station_idx].status = ST_OPEN;
+    if (ipc_mutex_unlock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+
+    if (rejected)
+        log_event(now, "Sygnał 2: otwarcie stanowiska %d odrzucone, trwa zamykanie stacji",
+                  station_idx + 1);
+    else if (before == ST_CLOSED)
+        log_event(now, "Sygnał 2: stanowisko %d otwarte", station_idx + 1);
+    else
+        log_event(now, "Sygnał 2: stanowisko %d było już otwarte, bez zmian", station_idx + 1);
+    return IPC_OK;
+}
+
+/* Wykonuje odebrane Sygnały 1 i 2; w Kasach 2 i 3 nic nie robi, bo ignorują te sygnały.
+ * Wynik inny niż IPC_OK oznacza ewakuację */
+static IpcResult handle_station_commands(StationState *state)
 {
     StationCommand commands[NUM_STATIONS];
+    IpcResult rc = IPC_OK;
 
     if (take_station_commands(commands) == 0)
-        return;
-    for (int i = 0; i < NUM_STATIONS; i++) {
-        if (commands[i] != CMD_NONE)
-            log_event(log_time(state), "odebrano polecenie: %s stanowisko %d",
-                      commands[i] == CMD_CLOSE ? "zamknij" : "otwórz", i + 1);
+        return IPC_OK;
+    for (int i = 0; i < NUM_STATIONS && rc == IPC_OK; i++) {
+        if (commands[i] == CMD_CLOSE)
+            rc = execute_close(state, i);
+        else if (commands[i] == CMD_OPEN)
+            rc = execute_open(state, i);
     }
+    return rc;
 }
 
 static int random_service_minutes(void)
@@ -236,11 +311,12 @@ static int random_service_minutes(void)
            (int)(random() % (SERVICE_MAX_MINUTES - SERVICE_MIN_MINUTES + 1));
 }
 
-/* Odczekuje czas obsługi, zawsze poza muteksem. Po innym sygnale niż pożar dosypia resztę;
- * IPC_INTR oznacza pożar */
-static IpcResult wait_service(const StationState *state, int has_bistro)
+/* Odczekuje czas obsługi, zawsze poza muteksem. Po Sygnałach 1 i 2 wykonuje polecenia
+ * i dosypia resztę; IPC_INTR oznacza pożar */
+static IpcResult wait_service(StationState *state, int has_bistro)
 {
     struct timespec left;
+    IpcResult rc;
     long ms;
 
     if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
@@ -257,6 +333,9 @@ static IpcResult wait_service(const StationState *state, int has_bistro)
             break;
         if (errno != EINTR)
             die_syscall("nanosleep");
+        rc = handle_station_commands(state);
+        if (rc != IPC_OK)
+            return rc;
     }
     return fire_requested ? IPC_INTR : IPC_OK;
 }
@@ -358,8 +437,6 @@ static void run_cashier(StationState *state, int cashier_idx)
         CashierMsg msg;
         IpcResult rc;
 
-        if (cashier_idx == 0)
-            handle_station_commands(state);
         if (update_status(state, cashier_idx, &status) != IPC_OK)
             return;
         /* Czekanie na muteks ponawia się po EINTR, więc pożar mógł przyjść w jego trakcie */
@@ -375,6 +452,9 @@ static void run_cashier(StationState *state, int cashier_idx)
 
         rc = ipc_recv_cashier(cashier_idx, &msg);
         if (rc == IPC_REMOVED)
+            return;
+        /* Także przed obsługą klienta, bo sygnał mógł przyjść, zanim kasa zaczęła odbierać */
+        if (handle_station_commands(state) != IPC_OK)
             return;
         if (rc == IPC_INTR || fire_requested || msg.mtype == MSG_TYPE_INTERNAL)
             continue;
