@@ -59,7 +59,8 @@ typedef struct {
     int meter_cleared; /* 1 = licznik 0.00, 0 = czeka na zapłatę */
     int waiting_bay;   /* czekający na wjazd na stanowisko */
     int waiting_meter; /* 1 = pojazd na stanowisku czeka na 0.00 */
-    pid_t current_pid; /* pojazd na stanowisku, 0 = brak */
+    pid_t current_pid; /* pojazd na stanowisku; 0 przy bay_occupied = 1 nie znaczy "wolne":
+                        * stanowisko przekazano następnemu z kolejki, który je zaraz przejmie */
     pid_t unpaid_pid;  /* pojazd, który jeszcze nie zapłacił, 0 = brak */
 } StationSlot;
 

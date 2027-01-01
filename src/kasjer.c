@@ -3,6 +3,7 @@
 #include "logger.h"
 
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,8 @@
 #define SERVICE_MIN_MINUTES 1
 #define SERVICE_MAX_MINUTES 2
 
+#define NSEC_PER_SEC 1000000000L
+
 typedef enum { CMD_NONE = 0, CMD_CLOSE, CMD_OPEN } StationCommand;
 
 /* Stan kas w chwili decyzji o otwarciu lub zamknięciu, do wpisu w logu */
@@ -22,6 +25,13 @@ typedef struct {
     int open_count; /* N: liczba kas CS_OPEN */
     int longest_queue;
 } CashierLoad;
+
+/* Wynik księgowania zapłaty, do wpisu w logu */
+typedef struct {
+    int now;
+    int booked;  /* 1 = klient doliczony do total_served, nawet gdy zaraz potem usunięto IPC */
+    int cleared; /* 1 = licznik stanowiska wyzerowany */
+} Payment;
 
 static volatile sig_atomic_t fire_requested = 0;    /* Sygnał 4 */
 static volatile sig_atomic_t closing_requested = 0; /* Sygnał 3 */
@@ -128,11 +138,14 @@ static int log_time(const StationState *state)
     return now;
 }
 
-/* Wpisuje kasę do pamięci dzielonej i zgłasza jej gotowość kierownikowi */
+/* Wpisuje kasę do pamięci dzielonej i zgłasza jej gotowość kierownikowi;
+ * IPC_INTR oznacza pożar, po którym stan się nie zmienia */
 static IpcResult register_cashier(StationState *state, int cashier_idx)
 {
     if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
         return IPC_REMOVED;
+    if (fire_requested)
+        return ipc_mutex_unlock(SEM_SHM_MUTEX) == IPC_OK ? IPC_INTR : IPC_REMOVED;
     state->cashiers[cashier_idx].pid = getpid();
     /* Stanu Kas 2 i 3 nie wolno nadpisać: ktoś mógł je już otworzyć */
     if (cashier_idx == 0)
@@ -357,7 +370,7 @@ static IpcResult execute_station_closing(StationState *state)
     return drivers == 0 ? wake_other_cashiers() : IPC_OK;
 }
 
-/* Wykonuje odebrane Sygnały 1-3; w Kasach 2 i 3 nic nie robi, bo ignorują te sygnały.
+/* Wykonuje odebrane Sygnały 1-3. Tylko dla Kasy 1, bo pozostałe ignorują te sygnały.
  * Wynik inny niż IPC_OK oznacza ewakuację */
 static IpcResult handle_requests(StationState *state)
 {
@@ -384,11 +397,59 @@ static int random_service_minutes(void)
            (int)(random() % (SERVICE_MAX_MINUTES - SERVICE_MIN_MINUTES + 1));
 }
 
-/* Odczekuje czas obsługi, zawsze poza muteksem. Po Sygnałach 1-3 wykonuje polecenia
- * i dosypia resztę; IPC_INTR oznacza pożar */
-static IpcResult wait_service(StationState *state, int has_bistro)
+/* Czy Sygnały 1-3 czekają na wykonanie */
+static int requests_pending(void)
 {
-    struct timespec left;
+    if (closing_requested)
+        return 1;
+    for (int i = 0; i < NUM_STATIONS; i++) {
+        if (station_commands[i] != CMD_NONE)
+            return 1;
+    }
+    return 0;
+}
+
+/* Sygnały, które przerywają obsługę klienta w danej kasie */
+static void fill_service_signals(sigset_t *set, int cashier_idx)
+{
+    if (sigemptyset(set) == -1)
+        die_syscall("sigemptyset");
+    if (sigaddset(set, SIGRTMIN) == -1)
+        die_syscall("sigaddset");
+    if (cashier_idx == 0 && (sigaddset(set, SIGTERM) == -1 ||
+                             sigaddset(set, SIGUSR1) == -1 || sigaddset(set, SIGUSR2) == -1))
+        die_syscall("sigaddset");
+}
+
+static struct timespec monotonic_now(void)
+{
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == -1)
+        die_syscall("clock_gettime(CLOCK_MONOTONIC)");
+    return now;
+}
+
+/* Zwraca 0, gdy termin już minął; inaczej 1 i pozostały czas w *left */
+static int time_left(const struct timespec *deadline, struct timespec *left)
+{
+    struct timespec now = monotonic_now();
+
+    left->tv_sec = deadline->tv_sec - now.tv_sec;
+    left->tv_nsec = deadline->tv_nsec - now.tv_nsec;
+    if (left->tv_nsec < 0) {
+        left->tv_sec--;
+        left->tv_nsec += NSEC_PER_SEC;
+    }
+    return left->tv_sec >= 0 && (left->tv_sec > 0 || left->tv_nsec > 0);
+}
+
+/* Odczekuje czas obsługi, zawsze poza muteksem. Po Sygnałach 1-3 wykonuje polecenia
+ * i czeka dalej do tego samego terminu; IPC_INTR oznacza pożar */
+static IpcResult wait_service(StationState *state, int cashier_idx, int has_bistro)
+{
+    struct timespec deadline, left;
+    sigset_t block, unblocked;
     IpcResult rc;
     long ms;
 
@@ -399,17 +460,37 @@ static IpcResult wait_service(StationState *state, int has_bistro)
         return IPC_REMOVED;
 
     ms *= random_service_minutes() + (has_bistro ? random_service_minutes() : 0);
-    left.tv_sec = ms / 1000;
-    left.tv_nsec = ms % 1000 * 1000000L;
-    while (!fire_requested) {
-        if (nanosleep(&left, &left) == 0)
-            break;
-        if (errno != EINTR)
-            die_syscall("nanosleep");
-        rc = handle_requests(state);
-        if (rc != IPC_OK)
-            return rc;
+    deadline = monotonic_now();
+    deadline.tv_sec += ms / 1000;
+    deadline.tv_nsec += ms % 1000 * 1000000L;
+    if (deadline.tv_nsec >= NSEC_PER_SEC) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= NSEC_PER_SEC;
     }
+
+    /* Flagi sprawdzamy przy zablokowanych sygnałach, a odblokowuje je dopiero ppoll(),
+     * atomowo z zaśnięciem. Tu nie obudzi kasy ani komunikat wewnętrzny, ani usunięcie IPC */
+    fill_service_signals(&block, cashier_idx);
+    if (sigprocmask(SIG_BLOCK, &block, &unblocked) == -1)
+        die_syscall("sigprocmask(SIG_BLOCK)");
+    while (!fire_requested) {
+        if (cashier_idx == 0 && requests_pending()) {
+            if (sigprocmask(SIG_SETMASK, &unblocked, NULL) == -1)
+                die_syscall("sigprocmask(SIG_SETMASK)");
+            rc = handle_requests(state);
+            if (rc != IPC_OK)
+                return rc;
+            if (sigprocmask(SIG_BLOCK, &block, NULL) == -1)
+                die_syscall("sigprocmask(SIG_BLOCK)");
+            continue;
+        }
+        if (!time_left(&deadline, &left))
+            break;
+        if (ppoll(NULL, 0, &left, &unblocked) == -1 && errno != EINTR)
+            die_syscall("ppoll");
+    }
+    if (sigprocmask(SIG_SETMASK, &unblocked, NULL) == -1)
+        die_syscall("sigprocmask(SIG_SETMASK)");
     return fire_requested ? IPC_INTR : IPC_OK;
 }
 
@@ -438,20 +519,39 @@ static IpcResult clear_meter(StationState *state, const CashierMsg *msg, int *cl
 
 /* Księguje zapłatę; IPC_INTR oznacza pożar, po którym stan stacji zostaje bez zmian */
 static IpcResult settle_payment(StationState *state, int cashier_idx,
-                                const CashierMsg *msg, int *cleared)
+                                const CashierMsg *msg, Payment *payment)
 {
+    *payment = (Payment){ .now = LOG_NO_TIME };
     if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
         return IPC_REMOVED;
     /* Czekanie na muteks ponawia się po EINTR, więc pożar mógł przyjść w jego trakcie */
     if (fire_requested)
         return ipc_mutex_unlock(SEM_SHM_MUTEX) == IPC_OK ? IPC_INTR : IPC_REMOVED;
 
-    if (clear_meter(state, msg, cleared) != IPC_OK)
+    if (clear_meter(state, msg, &payment->cleared) != IPC_OK)
         return IPC_REMOVED;
     state->cashiers[cashier_idx].queue_len--;
     state->cashiers[cashier_idx].served_count++;
     state->total_served++;
+    payment->booked = 1;
+    payment->now = state->sim_minutes;
     return ipc_mutex_unlock(SEM_SHM_MUTEX);
+}
+
+static void log_payment(int cashier_idx, const CashierMsg *msg, const Payment *payment)
+{
+    char station[16] = "brak";
+
+    if (msg->station_id >= 0)
+        snprintf(station, sizeof(station), "%d", msg->station_id + 1);
+    log_event(payment->now,
+              "obsłużono klienta: kasa=%d pid=%ld vip=%d stanowisko=%s kwota=%d.%02d zł",
+              cashier_idx + 1, (long)msg->driver_pid, msg->mtype == MSG_TYPE_VIP, station,
+              msg->amount_grosze / 100, msg->amount_grosze % 100);
+    if (msg->station_id >= 0 && !payment->cleared)
+        log_event(payment->now,
+                  "uwaga: stanowisko %s nie czekało na zapłatę od pid=%ld, licznik bez zmian",
+                  station, (long)msg->driver_pid);
 }
 
 /* Przy pełnej kolejce potwierdzeń blokuje; ponawia po każdym sygnale poza pożarem */
@@ -470,30 +570,18 @@ static IpcResult send_confirmation(const CashierMsg *request)
 /* Obsługuje jednego klienta; wynik inny niż IPC_OK oznacza ewakuację */
 static IpcResult serve_customer(StationState *state, int cashier_idx, const CashierMsg *msg)
 {
-    char station[16] = "brak";
+    Payment payment;
     IpcResult rc;
-    int cleared, now;
 
-    rc = wait_service(state, msg->has_bistro);
+    rc = wait_service(state, cashier_idx, msg->has_bistro);
     if (rc != IPC_OK)
         return rc;
-    rc = settle_payment(state, cashier_idx, msg, &cleared);
-    if (rc != IPC_OK)
-        return rc;
-    rc = send_confirmation(msg);
-    if (rc != IPC_OK)
-        return rc;
-
-    if (msg->station_id >= 0)
-        snprintf(station, sizeof(station), "%d", msg->station_id + 1);
-    now = log_time(state);
-    log_event(now, "obsłużono klienta: kasa=%d pid=%ld vip=%d stanowisko=%s kwota=%d.%02d zł",
-              cashier_idx + 1, (long)msg->driver_pid, msg->mtype == MSG_TYPE_VIP, station,
-              msg->amount_grosze / 100, msg->amount_grosze % 100);
-    if (msg->station_id >= 0 && !cleared)
-        log_event(now, "uwaga: stanowisko %s nie czekało na zapłatę od pid=%ld, licznik bez zmian",
-                  station, (long)msg->driver_pid);
-    return IPC_OK;
+    rc = settle_payment(state, cashier_idx, msg, &payment);
+    /* Przed potwierdzeniem, żeby kierowca nie zapisał odjazdu wcześniej, i także po usunięciu
+     * IPC w trakcie księgowania, żeby liczba wpisów zgadzała się z total_served */
+    if (payment.booked)
+        log_payment(cashier_idx, msg, &payment);
+    return rc == IPC_OK ? send_confirmation(msg) : rc;
 }
 
 /* Pętla główna; IPC_OK oznacza zwykły koniec pracy po Sygnale 3, inny wynik ewakuację.
@@ -510,7 +598,6 @@ static IpcResult run_cashier(StationState *state, int cashier_idx)
     while (!fire_requested) {
         CashierStatus status;
         CashierMsg msg;
-        IpcResult requests;
         int finished;
 
         /* Przed każdym zaśnięciem i po każdej pobudce, bo pętla zawsze wraca tutaj */
@@ -532,9 +619,12 @@ static IpcResult run_cashier(StationState *state, int cashier_idx)
         if (rc == IPC_REMOVED)
             return rc;
         /* Także przed obsługą klienta, bo sygnał mógł przyjść, zanim kasa zaczęła odbierać */
-        requests = handle_requests(state);
-        if (requests != IPC_OK)
-            return requests;
+        if (cashier_idx == 0) {
+            IpcResult requests = handle_requests(state);
+
+            if (requests != IPC_OK)
+                return requests;
+        }
         if (rc == IPC_INTR || fire_requested || msg.mtype == MSG_TYPE_INTERNAL)
             continue;
         rc = serve_customer(state, cashier_idx, &msg);
