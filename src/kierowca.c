@@ -7,6 +7,9 @@
 
 #define DRIVER_ARGC 7 /* nazwa programu + 6 argumentów */
 
+/* Indeksy stanowisk specjalnych; 0..STATION_LPG mają też paliwa E5, E10, B7 i B10 */
+enum { STATION_LPG = 6, STATION_HEAVY = 7, STATION_EV_FIRST = 8 };
+
 static volatile sig_atomic_t fire_requested = 0; /* Sygnał 4 */
 
 static void handle_fire(int signo)
@@ -67,12 +70,72 @@ static int log_time(const StationState *state)
     return now;
 }
 
+/* Czy pojazd może tankować lub ładować na stanowisku 0..9, niezależnie od jego statusu */
+static int station_fits(VehicleType vehicle, FuelType fuel, int station_idx)
+{
+    switch (fuel) {
+    case FUEL_E5:
+    case FUEL_E10:
+        return station_idx <= STATION_LPG;
+    case FUEL_B7:
+    case FUEL_B10:
+        return station_idx <= (vehicle == VEHICLE_CAR ? STATION_LPG : STATION_HEAVY);
+    case FUEL_LPG:
+        return station_idx == STATION_LPG;
+    case FUEL_EV:
+        return station_idx >= STATION_EV_FIRST;
+    case FUEL_CNG:
+    case FUEL_LNG:
+    case FUEL_H2:
+    case FUEL_NONE:
+    case FUEL_COUNT:
+        break;
+    }
+    return 0;
+}
+
+static int fuel_available(VehicleType vehicle, FuelType fuel)
+{
+    for (int i = 0; i < NUM_STATIONS; i++) {
+        if (station_fits(vehicle, fuel, i))
+            return 1;
+    }
+    return 0;
+}
+
+/* Odjazd pojazdu, którego paliwa stacja nie ma. Po Sygnale 3 powodem jest zamknięcie stacji,
+ * więc licznik odrzuconych się nie zmienia; IPC_INTR oznacza pożar, stan też bez zmian */
+static IpcResult reject_fuel(StationState *state, const char *fuel_name)
+{
+    IpcResult rc;
+    int now, closing;
+
+    if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    /* Czekanie na muteks ponawia się po EINTR, więc pożar mógł przyjść w jego trakcie */
+    if (fire_requested)
+        return ipc_mutex_unlock(SEM_SHM_MUTEX) == IPC_OK ? IPC_INTR : IPC_REMOVED;
+    now = state->sim_minutes;
+    closing = state->station_closing;
+    if (!closing)
+        state->total_rejected_fuel++;
+    rc = ipc_mutex_unlock(SEM_SHM_MUTEX);
+
+    /* Także po usunięciu IPC, żeby liczba wpisów zgadzała się z total_rejected_fuel */
+    if (closing)
+        log_event(now, "odjazd bez obsługi: stacja jest zamykana (Sygnał 3)");
+    else
+        log_event(now, "odjazd bez obsługi: paliwo %s jest niedostępne na stacji", fuel_name);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     StationState *state;
     FuelType fuel;
     VehicleType vehicle;
     DriverMode mode;
+    IpcResult rc = IPC_OK;
     int vip, bistro, early_leave, now;
 
     err_init("kierowca", ipc_detach);
@@ -97,6 +160,8 @@ int main(int argc, char **argv)
     /* Klient sklepu nie zajmuje stanowiska, więc nie może go opuścić przed zapłatą */
     if (mode == MODE_SHOP && early_leave)
         die_msg("early_leave=1 nie ma sensu w trybie SHOP");
+    if (mode == MODE_SHOP && !bistro)
+        die_msg("tryb SHOP wymaga bistro=1");
 
     /* Przed ipc_attach(), żeby pożar z chwili startu skończył się ewakuacją */
     setup_signals();
@@ -110,17 +175,19 @@ int main(int argc, char **argv)
     log_event(now, "start: paliwo=%s typ=%s tryb=%s vip=%d bistro=%d early_leave=%d",
               argv[1], argv[2], argv[3], vip, bistro, early_leave);
 
-    /* Ewakuowany kierowca niczego nie zwalnia i nie zmienia już StationState */
     if (fire_requested || now == LOG_NO_TIME)
+        rc = fire_requested ? IPC_INTR : IPC_REMOVED;
+    else if (mode != MODE_SHOP && !fuel_available(vehicle, fuel))
+        rc = reject_fuel(state, argv[1]);
+
+    /* Ewakuowany kierowca niczego nie zwalnia i nie zmienia już StationState */
+    if (rc != IPC_OK)
         log_event(log_time(state), "ewakuacja: %s, koniec pracy kierowcy",
                   fire_requested ? "pożar (Sygnał 4)" : "zasoby IPC usunięte");
 
     log_set_sync(NULL, NULL, NULL);
     log_close();
     ipc_detach();
-
-    /* vehicle posłuży do wyboru stanowiska w Etapie 4; tu tylko walidacja */
-    (void)vehicle;
 
     return EXIT_SUCCESS;
 }
