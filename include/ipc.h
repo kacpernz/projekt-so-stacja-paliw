@@ -176,6 +176,17 @@ IpcResult ipc_recv_reply(pid_t driver_pid, CashierMsg *out);
  * i tak ma co odebrać. Zwraca tylko IPC_OK lub IPC_REMOVED; wołać po zwolnieniu SEM_SHM_MUTEX */
 IpcResult ipc_notify_cashier(int cashier_idx);
 
+/* Stan kas w chwili decyzji o otwarciu lub zamknięciu, do wpisu w logu */
+typedef struct {
+    int now;
+    int clients;    /* K: suma wszystkich kolejek */
+    int open_count; /* N: liczba kas CS_OPEN */
+    int longest_queue;
+} CashierLoad;
+
+/* Odczytuje bieżące obciążenie kas. Wymaga SEM_SHM_MUTEX */
+CashierLoad ipc_read_load(const StationState *st);
+
 /* Minimalna liczba czynnych kas o danej porze, razem z Kasą 1 */
 int ipc_min_open_cashiers(int sim_minutes);
 

@@ -14,17 +14,7 @@
 #define SERVICE_MIN_MINUTES 1
 #define SERVICE_MAX_MINUTES 2
 
-#define NSEC_PER_SEC 1000000000L
-
 typedef enum { CMD_NONE = 0, CMD_CLOSE, CMD_OPEN } StationCommand;
-
-/* Stan kas w chwili decyzji o otwarciu lub zamknięciu, do wpisu w logu */
-typedef struct {
-    int now;
-    int clients;    /* K: suma wszystkich kolejek */
-    int open_count; /* N: liczba kas CS_OPEN */
-    int longest_queue;
-} CashierLoad;
 
 /* Wynik księgowania zapłaty, do wpisu w logu */
 typedef struct {
@@ -155,22 +145,6 @@ static IpcResult register_cashier(StationState *state, int cashier_idx)
     return ipc_sem_post(SEM_READY, 1);
 }
 
-/* Wymaga SEM_SHM_MUTEX */
-static CashierLoad read_load(const StationState *state)
-{
-    CashierLoad load = { .now = state->sim_minutes };
-
-    for (int i = 0; i < NUM_CASHIERS; i++) {
-        const CashierSlot *slot = &state->cashiers[i];
-
-        load.clients += slot->queue_len;
-        load.open_count += slot->status == CS_OPEN;
-        if (slot->queue_len > load.longest_queue)
-            load.longest_queue = slot->queue_len;
-    }
-    return load;
-}
-
 /* Po Sygnale 3 stację opuścił ostatni kierowca. Wymaga SEM_SHM_MUTEX */
 static int work_finished(const StationState *state)
 {
@@ -190,7 +164,7 @@ static IpcResult adjust_cashiers(StationState *state, int cashier_idx)
     /* Kasy właśnie kończą pracę, więc nie ma po co otwierać następnej za już zakończoną */
     if (work_finished(state))
         return ipc_mutex_unlock(SEM_SHM_MUTEX);
-    load = read_load(state);
+    load = ipc_read_load(state);
     if (ipc_open_cashier(state, &opened) != IPC_OK)
         return IPC_REMOVED;
     if (opened == -1)
@@ -235,7 +209,7 @@ static IpcResult update_status(StationState *state, int cashier_idx, CashierStat
         slot->pid = 0;
     *out = slot->status;
     served = slot->served_count;
-    load = read_load(state);
+    load = ipc_read_load(state);
     if (ipc_mutex_unlock(SEM_SHM_MUTEX) != IPC_OK)
         return IPC_REMOVED;
 
@@ -421,29 +395,6 @@ static void fill_service_signals(sigset_t *set, int cashier_idx)
         die_syscall("sigaddset");
 }
 
-static struct timespec monotonic_now(void)
-{
-    struct timespec now;
-
-    if (clock_gettime(CLOCK_MONOTONIC, &now) == -1)
-        die_syscall("clock_gettime(CLOCK_MONOTONIC)");
-    return now;
-}
-
-/* Zwraca 0, gdy termin już minął; inaczej 1 i pozostały czas w *left */
-static int time_left(const struct timespec *deadline, struct timespec *left)
-{
-    struct timespec now = monotonic_now();
-
-    left->tv_sec = deadline->tv_sec - now.tv_sec;
-    left->tv_nsec = deadline->tv_nsec - now.tv_nsec;
-    if (left->tv_nsec < 0) {
-        left->tv_sec--;
-        left->tv_nsec += NSEC_PER_SEC;
-    }
-    return left->tv_sec >= 0 && (left->tv_sec > 0 || left->tv_nsec > 0);
-}
-
 /* Odczekuje czas obsługi, zawsze poza muteksem. Po Sygnałach 1-3 wykonuje polecenia
  * i czeka dalej do tego samego terminu; IPC_INTR oznacza pożar */
 static IpcResult wait_service(StationState *state, int cashier_idx, int has_bistro)
@@ -460,13 +411,7 @@ static IpcResult wait_service(StationState *state, int cashier_idx, int has_bist
         return IPC_REMOVED;
 
     ms *= random_service_minutes() + (has_bistro ? random_service_minutes() : 0);
-    deadline = monotonic_now();
-    deadline.tv_sec += ms / 1000;
-    deadline.tv_nsec += ms % 1000 * 1000000L;
-    if (deadline.tv_nsec >= NSEC_PER_SEC) {
-        deadline.tv_sec++;
-        deadline.tv_nsec -= NSEC_PER_SEC;
-    }
+    deadline = deadline_after_ms(ms);
 
     /* Flagi sprawdzamy przy zablokowanych sygnałach, a odblokowuje je dopiero ppoll(),
      * atomowo z zaśnięciem. Tu nie obudzi kasy ani komunikat wewnętrzny, ani usunięcie IPC */

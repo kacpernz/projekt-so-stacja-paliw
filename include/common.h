@@ -1,6 +1,8 @@
 #ifndef COMMON_H
 #define COMMON_H
 
+#include <time.h>
+
 /* Indeksy stanowisk: 0..5 uniwersalne, 6 z LPG, 7 dla ciężarówek i autobusów, 8..9 EV */
 #define NUM_STATIONS 10
 #define NUM_CASHIERS 3 /* 0 = bistro (całą dobę), 1..2 = dynamiczne */
@@ -76,6 +78,12 @@ int parse_long(const char *str, long min, long max, long *out);
 int parse_fuel(const char *str, FuelType *out);
 int parse_vehicle(const char *str, VehicleType *out);
 int parse_mode(const char *str, DriverMode *out);
+
+/* Zwraca termin odległy o ms >= 0 milisekund, według CLOCK_MONOTONIC */
+struct timespec deadline_after_ms(long ms);
+
+/* Zwraca 0, gdy termin już minął; inaczej 1 i pozostały czas w *left */
+int time_left(const struct timespec *deadline, struct timespec *left);
 
 /* Wypełnia konfigurację z argv; przy błędnych danych kończy proces */
 void parse_config(int argc, char **argv, SimConfig *cfg);

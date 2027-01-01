@@ -562,6 +562,21 @@ IpcResult ipc_notify_cashier(int cashier_idx)
     return msg_result(rc, "msgsnd(powiadomienie kasy)");
 }
 
+CashierLoad ipc_read_load(const StationState *st)
+{
+    CashierLoad load = { .now = st->sim_minutes };
+
+    for (int i = 0; i < NUM_CASHIERS; i++) {
+        const CashierSlot *slot = &st->cashiers[i];
+
+        load.clients += slot->queue_len;
+        load.open_count += slot->status == CS_OPEN;
+        if (slot->queue_len > load.longest_queue)
+            load.longest_queue = slot->queue_len;
+    }
+    return load;
+}
+
 int ipc_min_open_cashiers(int sim_minutes)
 {
     if (sim_minutes >= DAY_START_MINUTES && sim_minutes < DAY_END_MINUTES)

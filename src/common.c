@@ -13,6 +13,9 @@
 
 #define ERR_BUF_SIZE 512
 
+#define NSEC_PER_SEC  1000000000L
+#define NSEC_PER_MSEC 1000000L
+
 #define MAX_MS_PER_SIM_MIN    60000
 #define MAX_ARRIVALS_PER_HOUR 3600
 
@@ -158,6 +161,41 @@ int parse_mode(const char *str, DriverMode *out)
         return -1;
     *out = (DriverMode)i;
     return 0;
+}
+
+static struct timespec monotonic_now(void)
+{
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == -1)
+        die_syscall("clock_gettime(CLOCK_MONOTONIC)");
+    return now;
+}
+
+struct timespec deadline_after_ms(long ms)
+{
+    struct timespec deadline = monotonic_now();
+
+    deadline.tv_sec += ms / 1000;
+    deadline.tv_nsec += ms % 1000 * NSEC_PER_MSEC;
+    if (deadline.tv_nsec >= NSEC_PER_SEC) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= NSEC_PER_SEC;
+    }
+    return deadline;
+}
+
+int time_left(const struct timespec *deadline, struct timespec *left)
+{
+    struct timespec now = monotonic_now();
+
+    left->tv_sec = deadline->tv_sec - now.tv_sec;
+    left->tv_nsec = deadline->tv_nsec - now.tv_nsec;
+    if (left->tv_nsec < 0) {
+        left->tv_sec--;
+        left->tv_nsec += NSEC_PER_SEC;
+    }
+    return left->tv_sec >= 0 && (left->tv_sec > 0 || left->tv_nsec > 0);
 }
 
 static int parse_int_opt(int opt, const char *arg, int min, int max)
