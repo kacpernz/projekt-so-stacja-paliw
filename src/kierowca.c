@@ -10,6 +10,9 @@
 /* Indeksy stanowisk specjalnych; 0..STATION_LPG mają też paliwa E5, E10, B7 i B10 */
 enum { STATION_LPG = 6, STATION_HEAVY = 7, STATION_EV_FIRST = 8 };
 
+/* Wynik wjazdu klienta SHOP na parking */
+typedef enum { PARK_TAKEN = 0, PARK_QUEUED, PARK_REFUSED } ParkResult;
+
 static volatile sig_atomic_t fire_requested = 0; /* Sygnał 4 */
 
 static void handle_fire(int signo)
@@ -129,6 +132,117 @@ static IpcResult reject_fuel(StationState *state, const char *fuel_name)
     return rc;
 }
 
+/* P na semaforze pass-the-baton, ponawiane po każdym sygnale poza pożarem (IPC_INTR) */
+static IpcResult wait_for_turn(int sem_num)
+{
+    IpcResult rc = IPC_INTR;
+
+    while (rc == IPC_INTR && !fire_requested)
+        rc = ipc_sem_wait(sem_num);
+    return rc;
+}
+
+/* Oddaje miejsce parkingowe: najpierw kierowcom po tankowaniu, potem klientom SHOP.
+ * Wymaga SEM_SHM_MUTEX */
+static IpcResult release_parking(StationState *state)
+{
+    if (state->park_wait_prio > 0) {
+        state->park_wait_prio--;
+        return ipc_sem_post(SEM_PARK_PRIO, 1);
+    }
+    if (state->park_wait_norm > 0) {
+        state->park_wait_norm--;
+        state->park_granted_norm++;
+        return ipc_sem_post(SEM_PARK_NORM, 1);
+    }
+    state->parking_free++;
+    return IPC_OK;
+}
+
+/* Zajmuje wolne miejsce albo ustawia klienta SHOP w zwykłej kolejce (PARK_QUEUED).
+ * IPC_INTR oznacza pożar, po którym stan się nie zmienia */
+static IpcResult request_parking(StationState *state, ParkResult *result, int *now)
+{
+    if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    if (fire_requested)
+        return ipc_mutex_unlock(SEM_SHM_MUTEX) == IPC_OK ? IPC_INTR : IPC_REMOVED;
+    *now = state->sim_minutes;
+    if (state->station_closing) {
+        *result = PARK_REFUSED;
+    } else if (state->parking_free > 0) {
+        /* Nikogo tu nie wyprzedza: zwalniane miejsce trafia najpierw do czekających */
+        state->parking_free--;
+        *result = PARK_TAKEN;
+    } else {
+        state->park_wait_norm++;
+        *result = PARK_QUEUED;
+    }
+    return ipc_mutex_unlock(SEM_SHM_MUTEX);
+}
+
+/* Po obudzeniu z SEM_PARK_NORM: przejmuje przekazane miejsce albo odjeżdża po Sygnale 3.
+ * park_wait_norm zmniejszył już budzący. IPC_INTR oznacza pożar, stan bez zmian */
+static IpcResult accept_parking(StationState *state, ParkResult *result, int *now)
+{
+    if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    if (fire_requested)
+        return ipc_mutex_unlock(SEM_SHM_MUTEX) == IPC_OK ? IPC_INTR : IPC_REMOVED;
+    *now = state->sim_minutes;
+    *result = PARK_REFUSED;
+    /* Bez przekazanego miejsca obudził go Sygnał 3, więc nie ma czego oddawać */
+    if (state->park_granted_norm > 0) {
+        state->park_granted_norm--;
+        if (!state->station_closing)
+            *result = PARK_TAKEN;
+        else if (release_parking(state) != IPC_OK)
+            return IPC_REMOVED;
+    }
+    return ipc_mutex_unlock(SEM_SHM_MUTEX);
+}
+
+/* Odjazd z parkingu; IPC_INTR oznacza pożar, po którym miejsce zostaje zajęte */
+static IpcResult leave_parking(StationState *state)
+{
+    int now;
+
+    if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    if (fire_requested)
+        return ipc_mutex_unlock(SEM_SHM_MUTEX) == IPC_OK ? IPC_INTR : IPC_REMOVED;
+    now = state->sim_minutes;
+    if (release_parking(state) != IPC_OK || ipc_mutex_unlock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    log_event(now, "odjazd: miejsce parkingowe zwolnione");
+    return IPC_OK;
+}
+
+/* Wizyta klienta SHOP; wynik inny niż IPC_OK oznacza ewakuację */
+static IpcResult visit_shop(StationState *state)
+{
+    ParkResult result;
+    IpcResult rc;
+    int now;
+
+    rc = request_parking(state, &result, &now);
+    if (rc == IPC_OK && result == PARK_QUEUED) {
+        log_event(now, "parking pełny: czeka na miejsce w zwykłej kolejce");
+        rc = wait_for_turn(SEM_PARK_NORM);
+        if (rc == IPC_OK)
+            rc = accept_parking(state, &result, &now);
+    }
+    if (rc != IPC_OK)
+        return rc;
+    if (result == PARK_REFUSED) {
+        log_event(now, "odjazd bez obsługi: stacja jest zamykana (Sygnał 3)");
+        return IPC_OK;
+    }
+    log_event(now, "zaparkowano: klient sklepu zajął miejsce parkingowe");
+    /* Tymczasowo bez zakupów: wizytę w Kasie 1 doda krok 4.5 */
+    return leave_parking(state);
+}
+
 int main(int argc, char **argv)
 {
     StationState *state;
@@ -177,7 +291,9 @@ int main(int argc, char **argv)
 
     if (fire_requested || now == LOG_NO_TIME)
         rc = fire_requested ? IPC_INTR : IPC_REMOVED;
-    else if (mode != MODE_SHOP && !fuel_available(vehicle, fuel))
+    else if (mode == MODE_SHOP)
+        rc = visit_shop(state);
+    else if (!fuel_available(vehicle, fuel))
         rc = reject_fuel(state, argv[1]);
 
     /* Ewakuowany kierowca niczego nie zwalnia i nie zmienia już StationState */
