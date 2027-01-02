@@ -21,10 +21,11 @@ enum { STATION_LPG = 6, STATION_HEAVY = 7, STATION_EV_FIRST = 8 };
 /* Wynik wjazdu klienta SHOP na parking */
 typedef enum { PARK_TAKEN = 0, PARK_QUEUED, PARK_REFUSED } ParkResult;
 
-/* Wynik wyboru stanowiska lub pobudki z jego kolejki */
+/* Wynik wyboru stanowiska lub pobudki z kolejki albo sprzed licznika */
 typedef enum {
-    BAY_TAKEN = 0,
+    BAY_STARTED = 0,     /* licznik przejęty: kierowca kończy tankowanie mimo Sygnałów 1 i 3 */
     BAY_QUEUED,
+    BAY_METER_BUSY,      /* stoi na stanowisku i czeka na zapłatę poprzednika */
     BAY_REDIRECTED,      /* stanowisko zamknięto podczas czekania: wybór od nowa */
     BAY_NONE_OPEN,       /* żadne zgodne stanowisko nie jest otwarte */
     BAY_STATION_CLOSING  /* Sygnał 3 */
@@ -425,6 +426,28 @@ static IpcResult release_bay(StationState *state, int station_idx)
     return IPC_OK;
 }
 
+/* Decyzja kierowcy stojącego na stanowisku: zaczyna tankować, czeka na licznik albo się
+ * wycofuje (BAY_REDIRECTED). Wymaga SEM_SHM_MUTEX */
+static IpcResult claim_meter(StationState *state, BayVisit *visit)
+{
+    StationSlot *station = &state->stations[visit->station_idx];
+
+    if (station->status != ST_OPEN) {
+        visit->result = BAY_REDIRECTED;
+        return release_bay(state, visit->station_idx);
+    }
+    if (station->meter_cleared) {
+        station->meter_cleared = 0;
+        station->unpaid_pid = getpid();
+        visit->result = BAY_STARTED;
+    } else {
+        /* Zeruje go ten, kto podnosi SEM_STATION_METER: jedno czekanie, jedno podniesienie */
+        station->waiting_meter = 1;
+        visit->result = BAY_METER_BUSY;
+    }
+    return IPC_OK;
+}
+
 /* Wybiera stanowisko i od razu je zajmuje albo staje w jego kolejce (BAY_QUEUED).
  * IPC_INTR oznacza pożar, po którym stan się nie zmienia */
 static IpcResult request_bay(StationState *state, VehicleType vehicle, FuelType fuel,
@@ -455,7 +478,8 @@ static IpcResult request_bay(StationState *state, VehicleType vehicle, FuelType 
     } else {
         station->bay_occupied = 1;
         station->current_pid = getpid();
-        visit->result = BAY_TAKEN;
+        if (claim_meter(state, visit) != IPC_OK)
+            return IPC_REMOVED;
     }
     return ipc_mutex_unlock(SEM_SHM_MUTEX);
 }
@@ -476,11 +500,23 @@ static IpcResult accept_bay(StationState *state, BayVisit *visit)
      * stanowisko bez właściciela */
     if (station->bay_occupied && station->current_pid == 0) {
         station->current_pid = getpid();
-        if (station->status == ST_OPEN)
-            visit->result = BAY_TAKEN;
-        else if (release_bay(state, visit->station_idx) != IPC_OK)
+        if (claim_meter(state, visit) != IPC_OK)
             return IPC_REMOVED;
     }
+    return ipc_mutex_unlock(SEM_SHM_MUTEX);
+}
+
+/* Po obudzeniu z SEM_STATION_METER: kasa wyzerowała licznik albo Sygnał 1 lub 3 zamknął
+ * stanowisko, a Sygnał 2 mógł je znów otworzyć. IPC_INTR oznacza pożar, stan bez zmian */
+static IpcResult recheck_meter(StationState *state, BayVisit *visit)
+{
+    if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    if (fire_requested)
+        return ipc_mutex_unlock(SEM_SHM_MUTEX) == IPC_OK ? IPC_INTR : IPC_REMOVED;
+    visit->now = state->sim_minutes;
+    if (claim_meter(state, visit) != IPC_OK)
+        return IPC_REMOVED;
     return ipc_mutex_unlock(SEM_SHM_MUTEX);
 }
 
@@ -500,36 +536,80 @@ static IpcResult leave_bay(StationState *state, int station_idx)
     return IPC_OK;
 }
 
-/* Zajmuje stanowisko, w razie potrzeby czekając w kolejce; po przekierowaniu wybiera od nowa.
- * Przy IPC_OK wynik to BAY_TAKEN albo powód odjazdu: BAY_NONE_OPEN, BAY_STATION_CLOSING */
+/* Wybiera stanowisko i w razie potrzeby czeka w jego kolejce; przy IPC_OK wynik jest
+ * każdy poza BAY_QUEUED */
+static IpcResult enter_bay(StationState *state, VehicleType vehicle, FuelType fuel,
+                           BayVisit *visit)
+{
+    IpcResult rc = request_bay(state, vehicle, fuel, visit);
+
+    if (rc != IPC_OK || visit->result != BAY_QUEUED)
+        return rc;
+    log_event(visit->now, "stanowisko %d zajęte: czeka w kolejce, pojazdów przed nim=%d",
+              visit->station_idx + 1, visit->queue_len);
+    rc = wait_for_turn(SEM_STATION_QUEUE_BASE + visit->station_idx);
+    if (rc == IPC_OK)
+        rc = accept_bay(state, visit);
+    if (rc == IPC_OK && visit->result == BAY_REDIRECTED)
+        log_event(visit->now, "przekierowanie: stanowisko %d zamknięto podczas czekania",
+                  visit->station_idx + 1);
+    return rc;
+}
+
+/* Czeka na stanowisku, aż licznik będzie wyzerowany; przy IPC_OK wynik to BAY_STARTED
+ * albo BAY_REDIRECTED, gdy stanowisko zamknięto i kierowca się z niego wycofał */
+static IpcResult wait_for_meter(StationState *state, BayVisit *visit)
+{
+    IpcResult rc;
+
+    while (visit->result == BAY_METER_BUSY) {
+        log_event(visit->now, "stanowisko %d: czeka na wyzerowanie licznika",
+                  visit->station_idx + 1);
+        rc = wait_for_turn(SEM_STATION_METER_BASE + visit->station_idx);
+        if (rc == IPC_OK)
+            rc = recheck_meter(state, visit);
+        if (rc != IPC_OK)
+            return rc;
+        if (visit->result == BAY_STARTED)
+            log_event(visit->now, "stanowisko %d: licznik wyzerowany, można tankować",
+                      visit->station_idx + 1);
+        else if (visit->result == BAY_REDIRECTED)
+            log_event(visit->now, "wycofanie: stanowisko %d zamknięto przed tankowaniem",
+                      visit->station_idx + 1);
+    }
+    return IPC_OK;
+}
+
+/* Zajmuje stanowisko z wyzerowanym licznikiem; po przekierowaniu lub wycofaniu wybiera od nowa.
+ * Przy IPC_OK wynik to BAY_STARTED albo powód odjazdu: BAY_NONE_OPEN, BAY_STATION_CLOSING */
 static IpcResult acquire_bay(StationState *state, VehicleType vehicle, FuelType fuel,
                              BayVisit *visit)
 {
     IpcResult rc;
 
-    /* Każdy obrót kończy pętlę albo zasypia w semop(), więc nie ma aktywnego czekania */
+    /* Ponowny obrót następuje tylko po pobudce z semop(), więc nie ma aktywnego czekania */
     do {
-        rc = request_bay(state, vehicle, fuel, visit);
-        if (rc != IPC_OK || visit->result != BAY_QUEUED)
-            return rc;
-        log_event(visit->now, "stanowisko %d zajęte: czeka w kolejce, pojazdów przed nim=%d",
-                  visit->station_idx + 1, visit->queue_len);
-        rc = wait_for_turn(SEM_STATION_QUEUE_BASE + visit->station_idx);
-        if (rc == IPC_OK)
-            rc = accept_bay(state, visit);
+        rc = enter_bay(state, vehicle, fuel, visit);
         if (rc != IPC_OK)
             return rc;
-        if (visit->result == BAY_REDIRECTED)
-            log_event(visit->now, "przekierowanie: stanowisko %d zamknięto podczas czekania",
-                      visit->station_idx + 1);
+        if (visit->result == BAY_STARTED || visit->result == BAY_METER_BUSY)
+            log_event(visit->now, "wjazd na stanowisko %d", visit->station_idx + 1);
+        rc = wait_for_meter(state, visit);
+        if (rc != IPC_OK)
+            return rc;
     } while (visit->result == BAY_REDIRECTED);
     return IPC_OK;
 }
 
 /* Wizyta kierowcy TANK lub CHARGE; wynik inny niż IPC_OK oznacza ewakuację */
 static IpcResult visit_station(StationState *state, VehicleType vehicle, FuelType fuel,
-                               const char *fuel_name)
+                               const char *fuel_name, int vip, int has_bistro)
 {
+    CashierMsg payment = {
+        .mtype = vip ? MSG_TYPE_VIP : MSG_TYPE_NORMAL,
+        .driver_pid = getpid(),
+        .has_bistro = has_bistro,
+    };
     BayVisit visit;
     IpcResult rc;
 
@@ -545,8 +625,12 @@ static IpcResult visit_station(StationState *state, VehicleType vehicle, FuelTyp
                   fuel_name);
         return IPC_OK;
     }
-    log_event(visit.now, "wjazd na stanowisko %d", visit.station_idx + 1);
-    return leave_bay(state, visit.station_idx);
+
+    /* Bez sprawdzania status i station_closing: kto zaczął tankować, kończy i płaci.
+     * Pojazd stoi na stanowisku do potwierdzenia, a licznik zeruje kasa */
+    payment.station_id = visit.station_idx;
+    rc = pay(state, &payment);
+    return rc == IPC_OK ? leave_bay(state, visit.station_idx) : rc;
 }
 
 int main(int argc, char **argv)
@@ -605,7 +689,7 @@ int main(int argc, char **argv)
     else if (!fuel_available(vehicle, fuel))
         rc = reject_fuel(state, argv[1]);
     else
-        rc = visit_station(state, vehicle, fuel, argv[1]);
+        rc = visit_station(state, vehicle, fuel, argv[1], vip, bistro);
 
     /* Ewakuowany kierowca niczego nie zwalnia i nie zmienia już StationState */
     if (rc != IPC_OK)
