@@ -4,14 +4,30 @@
 
 #include <signal.h>
 #include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
 
 #define DRIVER_ARGC 7 /* nazwa programu + 6 argumentów */
+
+#define CASHIER_BISTRO 0 /* jedyna kasa z zakupami, czynna całą dobę */
+
+/* Kwota zakupów w bistro: 5-60 zł */
+#define BISTRO_MIN_GROSZE 500
+#define BISTRO_MAX_GROSZE 6000
 
 /* Indeksy stanowisk specjalnych; 0..STATION_LPG mają też paliwa E5, E10, B7 i B10 */
 enum { STATION_LPG = 6, STATION_HEAVY = 7, STATION_EV_FIRST = 8 };
 
 /* Wynik wjazdu klienta SHOP na parking */
 typedef enum { PARK_TAKEN = 0, PARK_QUEUED, PARK_REFUSED } ParkResult;
+
+/* Wybrana kasa i stan kas z chwili dołączenia do kolejki, do wpisów w logu */
+typedef struct {
+    int cashier_idx;
+    int queue_len;  /* razem z tym kierowcą */
+    int opened_idx; /* kasa otwarta przez tego kierowcę lub -1 */
+    CashierLoad load;
+} CashierChoice;
 
 static volatile sig_atomic_t fire_requested = 0; /* Sygnał 4 */
 
@@ -218,9 +234,106 @@ static IpcResult leave_parking(StationState *state)
     return IPC_OK;
 }
 
-/* Wizyta klienta SHOP; wynik inny niż IPC_OK oznacza ewakuację */
-static IpcResult visit_shop(StationState *state)
+static int random_bistro_grosze(void)
 {
+    return BISTRO_MIN_GROSZE +
+           (int)(random() % (BISTRO_MAX_GROSZE - BISTRO_MIN_GROSZE + 1));
+}
+
+/* Zakupy tylko w kasie bistro, pozostali do najkrótszej kolejki. Kasa bistro jest otwarta,
+ * dopóki na stacji są kierowcy, więc wybór zawsze istnieje. Wymaga SEM_SHM_MUTEX */
+static int choose_cashier(const StationState *state, int has_bistro)
+{
+    int best = CASHIER_BISTRO;
+
+    if (has_bistro)
+        return best;
+    for (int i = 0; i < NUM_CASHIERS; i++) {
+        if (state->cashiers[i].status == CS_OPEN &&
+            state->cashiers[i].queue_len < state->cashiers[best].queue_len)
+            best = i;
+    }
+    return best;
+}
+
+/* Wybiera kasę i dolicza kierowcę do jej kolejki; zbyt długa kolejka otwiera następną kasę.
+ * queue_len zmniejsza już tylko kasa. IPC_INTR oznacza pożar, po którym stan się nie zmienia */
+static IpcResult join_cashier_queue(StationState *state, int has_bistro, CashierChoice *choice)
+{
+    if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    if (fire_requested)
+        return ipc_mutex_unlock(SEM_SHM_MUTEX) == IPC_OK ? IPC_INTR : IPC_REMOVED;
+    choice->cashier_idx = choose_cashier(state, has_bistro);
+    choice->queue_len = ++state->cashiers[choice->cashier_idx].queue_len;
+    choice->load = ipc_read_load(state);
+    if (ipc_open_cashier(state, &choice->opened_idx) != IPC_OK)
+        return IPC_REMOVED;
+    return ipc_mutex_unlock(SEM_SHM_MUTEX);
+}
+
+static void log_cashier_choice(const CashierChoice *choice, const CashierMsg *payment)
+{
+    const CashierLoad *load = &choice->load;
+    int min_open = ipc_min_open_cashiers(load->now);
+
+    log_event(load->now, "wybór kasy %d: osób w kolejce=%d vip=%d do zapłaty=%d.%02d zł",
+              choice->cashier_idx + 1, choice->queue_len, payment->mtype == MSG_TYPE_VIP,
+              payment->amount_grosze / 100, payment->amount_grosze % 100);
+    if (choice->opened_idx == -1)
+        return;
+    if (load->open_count < min_open)
+        log_event(load->now, "otwarcie kasy %d: za mało czynnych kas (minimum %d), K=%d N=%d",
+                  choice->opened_idx + 1, min_open, load->clients, load->open_count);
+    else
+        log_event(load->now, "otwarcie kasy %d: za długa kolejka (%d osób), K=%d N=%d",
+                  choice->opened_idx + 1, load->longest_queue, load->clients, load->open_count);
+}
+
+/* Płaci w wybranej kasie i czeka na potwierdzenie; wynik inny niż IPC_OK oznacza ewakuację.
+ * Blokuje, więc nie wolno wołać z zajętym SEM_SHM_MUTEX */
+static IpcResult pay(StationState *state, const CashierMsg *payment)
+{
+    CashierChoice choice;
+    CashierMsg reply;
+    IpcResult rc;
+
+    rc = join_cashier_queue(state, payment->has_bistro, &choice);
+    if (rc != IPC_OK)
+        return rc;
+    log_cashier_choice(&choice, payment);
+
+    /* Po sygnale innym niż pożar ponawia samo wysłanie lub odbiór, bez zmiany queue_len */
+    rc = IPC_INTR;
+    while (rc == IPC_INTR && !fire_requested)
+        rc = ipc_send_cashier(choice.cashier_idx, payment);
+    if (rc != IPC_OK)
+        return rc;
+    rc = IPC_INTR;
+    while (rc == IPC_INTR && !fire_requested)
+        rc = ipc_recv_reply(payment->driver_pid, &reply);
+    if (rc != IPC_OK)
+        return rc;
+
+    /* Kasa przerwała zapłatę z powodu pożaru: dalej tak samo jak po własnym Sygnale 4 */
+    if (reply.result != 0) {
+        fire_requested = 1;
+        return IPC_INTR;
+    }
+    log_event(log_time(state), "zapłata potwierdzona: kasa=%d kwota=%d.%02d zł",
+              choice.cashier_idx + 1, reply.amount_grosze / 100, reply.amount_grosze % 100);
+    return IPC_OK;
+}
+
+/* Wizyta klienta SHOP; wynik inny niż IPC_OK oznacza ewakuację */
+static IpcResult visit_shop(StationState *state, int vip)
+{
+    CashierMsg payment = {
+        .mtype = vip ? MSG_TYPE_VIP : MSG_TYPE_NORMAL,
+        .driver_pid = getpid(),
+        .station_id = -1,
+        .has_bistro = 1,
+    };
     ParkResult result;
     IpcResult rc;
     int now;
@@ -239,8 +352,11 @@ static IpcResult visit_shop(StationState *state)
         return IPC_OK;
     }
     log_event(now, "zaparkowano: klient sklepu zajął miejsce parkingowe");
-    /* Tymczasowo bez zakupów: wizytę w Kasie 1 doda krok 4.5 */
-    return leave_parking(state);
+
+    /* Bez sprawdzania station_closing: kto zaparkował przed Sygnałem 3, kończy zakupy */
+    payment.amount_grosze = random_bistro_grosze();
+    rc = pay(state, &payment);
+    return rc == IPC_OK ? leave_parking(state) : rc;
 }
 
 int main(int argc, char **argv)
@@ -280,6 +396,9 @@ int main(int argc, char **argv)
     /* Przed ipc_attach(), żeby pożar z chwili startu skończył się ewakuacją */
     setup_signals();
 
+    /* PID w ziarnie, bo wielu kierowców startuje w tej samej sekundzie */
+    srandom((unsigned)time(NULL) ^ (unsigned)getpid());
+
     /* Przed otwarciem logu: bez kierownika proces kończy się tutaj i nie tworzy logs/ */
     state = ipc_attach();
     log_open("KIEROWCA");
@@ -292,7 +411,7 @@ int main(int argc, char **argv)
     if (fire_requested || now == LOG_NO_TIME)
         rc = fire_requested ? IPC_INTR : IPC_REMOVED;
     else if (mode == MODE_SHOP)
-        rc = visit_shop(state);
+        rc = visit_shop(state, vip);
     else if (!fuel_available(vehicle, fuel))
         rc = reject_fuel(state, argv[1]);
 
