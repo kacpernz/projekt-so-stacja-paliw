@@ -2,6 +2,8 @@
 #include "ipc.h"
 #include "logger.h"
 
+#include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <time.h>
@@ -15,8 +17,35 @@
 #define BISTRO_MIN_GROSZE 500
 #define BISTRO_MAX_GROSZE 6000
 
+/* Moc ładowarki DC w kW */
+#define CHARGE_MIN_KW 50
+#define CHARGE_MAX_KW 100
+
 /* Indeksy stanowisk specjalnych; 0..STATION_LPG mają też paliwa E5, E10, B7 i B10 */
 enum { STATION_LPG = 6, STATION_HEAVY = 7, STATION_EV_FIRST = 8 };
+
+typedef struct {
+    int min;
+    int max;
+} Range;
+
+/* Czas w minutach symulacji i ilość paliwa w litrach */
+static const Range car_minutes = { 3, 6 }, heavy_minutes = { 6, 12 }, charge_minutes = { 40, 60 };
+static const Range car_liters = { 20, 60 }, heavy_liters = { 100, 400 };
+
+/* Cena w groszach za litr, a dla EV za kWh; 0 = paliwo niedostępne */
+static const int fuel_prices[FUEL_COUNT] = {
+    [FUEL_E5] = 629, [FUEL_E10] = 599, [FUEL_B7] = 619,
+    [FUEL_B10] = 609, [FUEL_LPG] = 299, [FUEL_EV] = 279,
+};
+
+/* Wylosowany przebieg tankowania lub ładowania */
+typedef struct {
+    int minutes;
+    int liters;   /* 0 przy ładowaniu */
+    int power_kw; /* 0 przy tankowaniu */
+    int cost_grosze;
+} Refuel;
 
 /* Wynik wjazdu klienta SHOP na parking */
 typedef enum { PARK_TAKEN = 0, PARK_QUEUED, PARK_REFUSED } ParkResult;
@@ -252,10 +281,14 @@ static IpcResult leave_parking(StationState *state)
     return IPC_OK;
 }
 
+static int random_between(int min, int max)
+{
+    return min + (int)(random() % (max - min + 1));
+}
+
 static int random_bistro_grosze(void)
 {
-    return BISTRO_MIN_GROSZE +
-           (int)(random() % (BISTRO_MAX_GROSZE - BISTRO_MIN_GROSZE + 1));
+    return random_between(BISTRO_MIN_GROSZE, BISTRO_MAX_GROSZE);
 }
 
 /* Zakupy tylko w kasie bistro, pozostali do najkrótszej kolejki. Kasa bistro jest otwarta,
@@ -601,6 +634,95 @@ static IpcResult acquire_bay(StationState *state, VehicleType vehicle, FuelType 
     return IPC_OK;
 }
 
+static Refuel plan_refuel(VehicleType vehicle, FuelType fuel)
+{
+    const Range *minutes = vehicle == VEHICLE_CAR ? &car_minutes : &heavy_minutes;
+    const Range *liters = vehicle == VEHICLE_CAR ? &car_liters : &heavy_liters;
+    Refuel plan = { 0 };
+
+    if (fuel == FUEL_EV) {
+        plan.minutes = random_between(charge_minutes.min, charge_minutes.max);
+        plan.power_kw = random_between(CHARGE_MIN_KW, CHARGE_MAX_KW);
+        /* Dzielenie na końcu, żeby nie zgubić części kWh */
+        plan.cost_grosze = plan.power_kw * plan.minutes * fuel_prices[fuel] / 60;
+    } else {
+        plan.minutes = random_between(minutes->min, minutes->max);
+        plan.liters = random_between(liters->min, liters->max);
+        plan.cost_grosze = plan.liters * fuel_prices[fuel];
+    }
+    return plan;
+}
+
+/* Śpi do terminu, zawsze poza muteksem; przerywa to tylko pożar (IPC_INTR) */
+static IpcResult wait_until(const struct timespec *deadline)
+{
+    struct timespec left;
+    sigset_t block, unblocked;
+
+    if (sigemptyset(&block) == -1)
+        die_syscall("sigemptyset");
+    if (sigaddset(&block, SIGRTMIN) == -1)
+        die_syscall("sigaddset");
+
+    /* Flagę sprawdzamy przy zablokowanym sygnale, a odblokowuje go dopiero ppoll(), atomowo
+     * z zaśnięciem. Usunięcie IPC tu nie obudzi, więc pożar z tego okna nie może zginąć */
+    if (sigprocmask(SIG_BLOCK, &block, &unblocked) == -1)
+        die_syscall("sigprocmask(SIG_BLOCK)");
+    while (!fire_requested && time_left(deadline, &left)) {
+        if (ppoll(NULL, 0, &left, &unblocked) == -1 && errno != EINTR)
+            die_syscall("ppoll");
+    }
+    if (sigprocmask(SIG_SETMASK, &unblocked, NULL) == -1)
+        die_syscall("sigprocmask(SIG_SETMASK)");
+    return fire_requested ? IPC_INTR : IPC_OK;
+}
+
+static void log_refuel_end(int now, int station_idx, const Refuel *refuel)
+{
+    int energy = refuel->power_kw * refuel->minutes * 10 / 60; /* dziesiąte części kWh */
+
+    if (refuel->power_kw > 0)
+        log_event(now, "koniec ładowania: stanowisko=%d czas=%d min moc=%d kW ilość=%d.%d kWh "
+                  "kwota=%d.%02d zł", station_idx + 1, refuel->minutes, refuel->power_kw,
+                  energy / 10, energy % 10, refuel->cost_grosze / 100, refuel->cost_grosze % 100);
+    else
+        log_event(now, "koniec tankowania: stanowisko=%d czas=%d min ilość=%d l kwota=%d.%02d zł",
+                  station_idx + 1, refuel->minutes, refuel->liters,
+                  refuel->cost_grosze / 100, refuel->cost_grosze % 100);
+}
+
+/* Tankuje lub ładuje na zajętym stanowisku i podaje koszt. IPC_INTR oznacza pożar: kierowca
+ * nie płaci, a licznik i unpaid_pid zostają bez zmian */
+static IpcResult refuel_vehicle(StationState *state, VehicleType vehicle, FuelType fuel,
+                                const char *fuel_name, int station_idx, int *cost_grosze)
+{
+    Refuel refuel = plan_refuel(vehicle, fuel);
+    struct timespec deadline;
+    IpcResult rc;
+    long ms;
+    int now;
+
+    if (ipc_mutex_lock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+    if (fire_requested)
+        return ipc_mutex_unlock(SEM_SHM_MUTEX) == IPC_OK ? IPC_INTR : IPC_REMOVED;
+    now = state->sim_minutes;
+    ms = state->ms_per_sim_min;
+    if (ipc_mutex_unlock(SEM_SHM_MUTEX) != IPC_OK)
+        return IPC_REMOVED;
+
+    deadline = deadline_after_ms(ms * refuel.minutes);
+    log_event(now, "początek %s: stanowisko=%d paliwo=%s czas=%d min",
+              fuel == FUEL_EV ? "ładowania" : "tankowania", station_idx + 1, fuel_name,
+              refuel.minutes);
+    rc = wait_until(&deadline);
+    if (rc != IPC_OK)
+        return rc;
+    log_refuel_end(log_time(state), station_idx, &refuel);
+    *cost_grosze = refuel.cost_grosze;
+    return IPC_OK;
+}
+
 /* Wizyta kierowcy TANK lub CHARGE; wynik inny niż IPC_OK oznacza ewakuację */
 static IpcResult visit_station(StationState *state, VehicleType vehicle, FuelType fuel,
                                const char *fuel_name, int vip, int has_bistro)
@@ -628,6 +750,12 @@ static IpcResult visit_station(StationState *state, VehicleType vehicle, FuelTyp
 
     /* Bez sprawdzania status i station_closing: kto zaczął tankować, kończy i płaci.
      * Pojazd stoi na stanowisku do potwierdzenia, a licznik zeruje kasa */
+    rc = refuel_vehicle(state, vehicle, fuel, fuel_name, visit.station_idx,
+                        &payment.amount_grosze);
+    if (rc != IPC_OK)
+        return rc;
+    if (has_bistro)
+        payment.amount_grosze += random_bistro_grosze();
     payment.station_id = visit.station_idx;
     rc = pay(state, &payment);
     return rc == IPC_OK ? leave_bay(state, visit.station_idx) : rc;
